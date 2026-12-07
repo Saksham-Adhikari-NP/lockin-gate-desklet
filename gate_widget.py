@@ -25,11 +25,11 @@ from study_core import Ledger, CAP, shade
 from study_coach import Coach, KINDS, BREAK_MINUTES
 import coach_ui
 from hud_ui import HeadsUpHUD, split_topic, short_subject, format_clock
-from study_sync import RivalSync, build_payload, is_live, make_member_id, DEFAULT_SYNC_URL
+from study_sync import RivalSync, build_payload, is_live, make_member_id, format_seen, syllabus_diff_summary, DEFAULT_SYNC_URL
 
 BASE = Path(__file__).resolve().parent
 DATA = BASE / "data"
-W, FULL_H, MINI_H = 344, 740, 300
+W, FULL_H, MINI_H = 344, 740, 272
 GREEN = "#73e4a2"
 AMBER = "#f0b86e"
 WHITE = "#eef5f1"
@@ -286,10 +286,10 @@ class Widget(Gtk.Window):
         target = date.fromisoformat(self.cfg["target"])
         days_left = max(0, (target - today).days)
 
-        # ── Header / Countdown panel ──
-        self.panel(c, 4, 108)
-        self.text(c, "●  LOCK IN", 20, 16, 10, AMBER if self.break_running else GREEN, "Bold")
-        self.text(c, "GATE / CS 2028", 20, 37, 9, MUTED)
+        # ── Header / Countdown panel (y=4..98) ──
+        self.panel(c, 4, 94)
+        self.text(c, "●  LOCK IN", 20, 14, 10, AMBER if self.break_running else GREEN, "Bold")
+        self.text(c, "GATE / CS 2028", 20, 33, 8.5, MUTED)
         rivals = self.get_rivals()
         live_rivals = [r for r in rivals if is_live(r)]
         vs_lbl = "● VS" if live_rivals else "VS"
@@ -300,26 +300,26 @@ class Widget(Gtk.Window):
                 if rivals else "Share a room code with a friend to compare hours & syllabus"
             )
         )
-        self.button(c, vs_lbl, 148, 15, 42, 24, self.show_rivals,
+        self.button(c, vs_lbl, 148, 13, 42, 23, self.show_rivals,
                     accent=GREEN if live_rivals else (AMBER if rivals else None), hint=vs_hint)
         hud_on = bool(self.cfg.get("hud_pinned", False)) or (self.hud is not None and self.hud.get_visible())
-        self.button(c, "HUD", 196, 15, 42, 24, self.toggle_hud, accent=GREEN if hud_on else None,
+        self.button(c, "HUD", 196, 13, 42, 23, self.toggle_hud, accent=GREEN if hud_on else None,
                     hint="Show / pin floating heads-up timer pill")
-        self.button(c, "−" if not self.compact else "+", 244, 15, 24, 24, self.toggle_compact, hint="Collapse / expand")
-        self.button(c, "⚙", 274, 15, 24, 24, self.settings, hint="Settings, exam date, GateTech URL, HUD & opacity")
-        self.button(c, "⋯", 304, 15, 22, 24, self.context_menu, hint="Wallpaper widget controls")
-        self.text(c, f"{days_left:,}", 19, 53, 29, WHITE, "Bold")
-        self.text(c, "DAYS TO GO", 117, 64, 9, GREEN, "Bold")
+        self.button(c, "−" if not self.compact else "+", 244, 13, 24, 23, self.toggle_compact, hint="Collapse / expand")
+        self.button(c, "⚙", 274, 13, 24, 23, self.settings, hint="Settings, exam date, GateTech URL, HUD & opacity")
+        self.button(c, "⋯", 304, 13, 22, 23, self.context_menu, hint="Wallpaper widget controls")
+        self.text(c, f"{days_left:,}", 19, 46, 27, WHITE, "Bold")
+        self.text(c, "DAYS TO GO", 114, 55, 9, GREEN, "Bold")
         when = target.strftime("%d %b %Y")
-        self.text(c, f"{when} · {'planning date*' if self.cfg['provisional'] else 'your exam date'}", 118, 84, 8, MUTED)
+        self.text(c, f"{when} · {'planning date*' if self.cfg['provisional'] else 'your exam date'}", 115, 74, 8, MUTED)
 
-        # ── Timer + Subtopic panel ──
-        self.panel(c, 120, 175)
+        # ── Timer + Subtopic panel (y=104..266) ──
+        self.panel(c, 104, 162)
         subject = self.cfg["subject"]
-        self.button(c, subject + "  ▾", 19, 131, 306, 25, self.subject_menu,
+        self.button(c, subject + "  ▾", 19, 113, 306, 24, self.subject_menu,
                     hint="Select a subject; changing it pauses and saves the current session")
         topic = self.cfg.get("topic", "")
-        self.button(c, "↳  " + (topic or "Choose topic / subtopic") + "  ▾", 19, 160, 306, 23, self.topic_menu,
+        self.button(c, "↳  " + (topic or "Choose topic / subtopic") + "  ▾", 19, 141, 306, 22, self.topic_menu,
                     hint="Select a topic or subtopic; add your own from this menu")
 
         if self.break_running:
@@ -343,34 +343,33 @@ class Widget(Gtk.Window):
             clock_str = format_clock(self.elapsed, countdown=False)
             clock_col = WHITE
 
-        self.text(c, caption, 20, 188, 7.5, cap_col, "Bold", width=148)
-        self.text(c, clock_str, 18, 201, 21, clock_col, "Normal", width=148, family="Ubuntu Mono")
+        self.text(c, caption, 20, 168, 7.5, cap_col, "Bold", width=148)
+        self.text(c, clock_str, 18, 180, 20.5, clock_col, "Normal", width=148, family="Ubuntu Mono")
 
-        # Vertical divider + Subtopic readout right alongside the timer
         color(c, "#bddbc9", .18)
         c.set_line_width(1)
-        c.move_to(169, 191)
-        c.line_to(169, 231)
+        c.move_to(169, 171)
+        c.line_to(169, 209)
         c.stroke()
 
         leaf, parent = split_topic(topic)
         today_min = int(total // 60)
         if self.break_running:
-            self.text(c, "5-MIN BREAK", 177, 188, 7, AMBER, "Bold", width=148)
-            self.text(c, "Stand up & hydrate", 177, 200, 9.5, WHITE, "Bold", width=148)
-            self.text(c, "Next: Lectures", 177, 217, 7.5, AMBER, "Normal", width=148)
+            self.text(c, "5-MIN BREAK", 177, 168, 7, AMBER, "Bold", width=148)
+            self.text(c, "Stand up & hydrate", 177, 180, 9.5, WHITE, "Bold", width=148)
+            self.text(c, "Next: Lectures", 177, 196, 7.5, AMBER, "Normal", width=148)
         else:
-            self.text(c, "SUBTOPIC", 177, 188, 7, MUTED, "Bold", width=148)
-            self.text(c, leaf or short_subject(subject), 177, 200, 9.5, WHITE, "Bold", width=148)
+            self.text(c, "SUBTOPIC", 177, 168, 7, MUTED, "Bold", width=148)
+            self.text(c, leaf or short_subject(subject), 177, 180, 9.5, WHITE, "Bold", width=148)
             if parent:
-                self.text(c, parent, 177, 217, 7.5, MUTED, "Normal", width=148)
+                self.text(c, parent, 177, 196, 7.5, MUTED, "Normal", width=148)
             elif 30 <= today_min < 60:
-                self.text(c, f"{60 - today_min} min to earn green!", 177, 217, 7.5, GREEN, "Bold", width=148)
+                self.text(c, f"{60 - today_min} min to earn green!", 177, 196, 7.5, GREEN, "Bold", width=148)
             else:
-                self.text(c, f"{short_subject(subject)} · {today_min}/{budget_min}m", 177, 217, 7.5, MUTED, "Normal", width=148)
+                self.text(c, f"{short_subject(subject)} · {today_min}/{budget_min}m", 177, 196, 7.5, MUTED, "Normal", width=148)
 
         # Daily progress bar with 60-min green marker
-        bar_x, bar_y, bar_w, bar_h = 20, 237, 304, 4
+        bar_x, bar_y, bar_w, bar_h = 20, 215, 304, 4
         rounded(c, bar_x, bar_y, bar_w, bar_h, 2)
         color(c, "#24332e", .95)
         c.fill()
@@ -388,18 +387,18 @@ class Widget(Gtk.Window):
         c.stroke()
 
         if self.break_running:
-            self.button(c, "⏭  SKIP BREAK", 20, 248, 205, 34, self.skip_break, True,
+            self.button(c, "⏭  SKIP BREAK", 20, 226, 205, 32, self.skip_break, True,
                         hint="End break early and move on to lectures", accent=AMBER)
         else:
-            self.button(c, "Ⅱ  PAUSE & SAVE" if self.running else "▶  START FOCUS", 20, 248, 205, 34, self.toggle, True)
-        self.button(c, "RATE" if hasattr(self, "coach") else "↗  LOG", 234, 248, 90, 34,
+            self.button(c, "Ⅱ  PAUSE & SAVE" if self.running else "▶  START FOCUS", 20, 226, 205, 32, self.toggle, True)
+        self.button(c, "RATE" if hasattr(self, "coach") else "↗  LOG", 234, 226, 90, 32,
                     self.rate_session if hasattr(self, "coach") else self.history,
-                    hint="Rate basics and solving; study minutes are already saved")
+                    hint="Rate basics, solving & question count; study minutes are already saved")
         if self.compact:
             return False
 
-        # ── Coach / Daily Ritual panel ──
-        self.panel(c, 303, 115)
+        # ── Coach / Daily Ritual panel (y=272..378) ──
+        self.panel(c, 272, 106)
         if hasattr(self, "coach"):
             plan = self.coach_plan
             pending = plan["pending"]
@@ -408,13 +407,13 @@ class Widget(Gtk.Window):
             if pending:
                 title = "RATE THE LAST SESSION"
                 name = pending["topic"]
-                subtitle = "Basics + solving. No error-log writing."
+                subtitle = "Basics + solving + question count."
                 primary_lbl = "RATE NOW"
                 primary_accent = GREEN
             elif self.break_running:
                 title = "BREAK IN PROGRESS · NOT COUNTED"
                 name = f"{format_clock(self.break_remaining, countdown=True)} left · stand up"
-                subtitle = "Timer runs on HUD. Lectures queue automatically next."
+                subtitle = "Timer runs on HUD. Lectures queue next."
                 primary_lbl = "⏭ SKIP BREAK"
                 primary_accent = AMBER
             elif task:
@@ -428,7 +427,7 @@ class Widget(Gtk.Window):
                 elif kind == "break":
                     title = "NEXT · 5 MIN · BREAK"
                     name = "5-min break · timer only"
-                    subtitle = "Stand up & stretch. HUD counts down; 0 min logged."
+                    subtitle = "Stand up & stretch. HUD counts down; 0m logged."
                     primary_lbl = "▶ 5M BREAK"
                     primary_accent = AMBER
                 elif kind == "recall":
@@ -450,72 +449,140 @@ class Widget(Gtk.Window):
                 primary_lbl = "OPEN PLAN"
                 primary_accent = GREEN
 
-            self.text(c, title, 20, 314, 7.8, primary_accent, "Bold", width=240 if due_count else 305)
+            self.text(c, title, 20, 282, 7.8, primary_accent, "Bold", width=240 if due_count else 305)
             if due_count:
-                self.button(c, f"{due_count} DUE", 272, 310, 53, 19, self.show_coach_plan,
+                self.button(c, f"{due_count} DUE", 272, 279, 53, 18, self.show_coach_plan,
                             accent=AMBER, hint=f"{due_count} overdue spaced reviews — click to open PLAN")
-            self.text(c, name, 20, 334, 11, WHITE, "Bold", width=304)
-            self.text(c, subtitle, 20, 355, 8, MUTED, width=305)
+            self.text(c, name, 20, 300, 10.5, WHITE, "Bold", width=304)
+            self.text(c, subtitle, 20, 319, 8, MUTED, width=305)
             primary_act = self.skip_break if (self.break_running and not pending) else self.coach_next
-            self.button(c, primary_lbl, 20, 382, 114, 26, primary_act, True, accent=primary_accent)
-            self.button(c, "PLAN", 140, 382, 56, 26, self.show_coach_plan,
+            self.button(c, primary_lbl, 20, 344, 114, 25, primary_act, True, accent=primary_accent)
+            self.button(c, "PLAN", 140, 344, 56, 25, self.show_coach_plan,
                         hint="View block progress, ritual, overdue reviews & daily budget")
-            self.button(c, "PYQ ↗", 202, 382, 48, 26, self.open_gatetech_pyqs,
+            self.button(c, "PYQ ↗", 202, 344, 48, 25, self.open_gatetech_pyqs,
                         hint="Open gatetech.in/gate/pyq in Brave (untracked here)")
             covered = self.coach.covered(subject, topic)
-            self.button(c, ("✓ " if covered else "□ ") + "Done", 256, 382, 69, 26, self.toggle_covered,
+            self.button(c, ("✓ " if covered else "□ ") + "Done", 256, 344, 69, 25, self.toggle_covered,
                         hint="Tick the currently selected topic as covered; minutes alone never tick it")
         else:
-            self.text(c, "TODAY’S CONTRACT", 20, 316, 9, MUTED, "Bold")
-            self.text(c, f"{int(total//60)} / {self.cfg['goal_minutes']} min", 20, 338, 17, WHITE, "Bold")
-            self.button(c, "✓" if self.ledger.mission_done() else "□", 19, 385, 22, 22, self.mission)
-            self.text(c, self.cfg["mission"], 49, 388, 9, MUTED, width=270)
+            self.text(c, "TODAY’S CONTRACT", 20, 286, 9, MUTED, "Bold")
+            self.text(c, f"{int(total//60)} / {self.cfg['goal_minutes']} min", 20, 308, 17, WHITE, "Bold")
+            self.button(c, "✓" if self.ledger.mission_done() else "□", 19, 346, 22, 22, self.mission)
+            self.text(c, self.cfg["mission"], 49, 349, 9, MUTED, width=270)
 
-        # ── Heatmap panel ──
-        self.panel(c, 426, 143)
+        # ── Always-Visible Rival Card (y=384..472) ──
+        self.panel(c, 384, 88)
         all_days = self.ledger.days()
+        me_summary = build_payload(self.ledger, getattr(self, "coach", None), self.running, self.break_running,
+                                   self.current_task, self.cfg.get("display_name") or "You")
+        if rivals:
+            rv = live_rivals[0] if live_rivals else rivals[0]
+            rname = (rv.get("name") or "Friend").strip().split()[0][:12]
+            if is_live(rv):
+                rsub = split_topic(rv.get("topic", ""))[0] or short_subject(rv.get("subject", ""))
+                hdr_txt = f"● {rname.upper()} · LIVE: {rsub}"
+                hdr_col = GREEN
+            elif rv.get("on_break"):
+                hdr_txt = f"● {rname.upper()} · 5M BREAK"
+                hdr_col = AMBER
+            else:
+                hdr_txt = f"VS {rname.upper()} · seen {format_seen(rv.get('updated_at'))}"
+                hdr_col = MUTED
+            self.text(c, hdr_txt, 20, 392, 7.8, hdr_col, "Bold", width=248)
+            self.button(c, "DIFF ↗", 274, 389, 51, 18, self.show_rivals,
+                        accent=GREEN if is_live(rv) else None, hint="Open full Rival Scoreboard & Syllabus Diff")
+
+            my_t = int(me_summary["today_min"])
+            my_wk = me_summary["week_min"] / 60.0
+            rv_t = int(rv.get("today_min", 0)) if rv.get("day") == str(today) else 0
+            rv_wk = float(rv.get("week_min", 0)) / 60.0
+            self.text(c, f"YOU  {my_t}m · {my_wk:.1f}h wk", 20, 411, 8, GREEN, "Bold", width=148)
+            self.text(c, f"{rname.upper()}  {rv_t}m · {rv_wk:.1f}h wk", 176, 411, 8, AMBER, "Bold", width=148)
+
+            # Dual daily race bars (toward 4h cap with 3h target ticks)
+            for bx, val_m, bar_col in [(20, my_t, GREEN), (176, rv_t, AMBER)]:
+                bw = 148
+                rounded(c, bx, 426, bw, 4, 2)
+                color(c, "#24332e", .95)
+                c.fill()
+                rf = max(0.0, min(1.0, val_m / 240.0))
+                if rf > 0.005:
+                    rounded(c, bx, 426, max(4, bw * rf), 4, 2)
+                    color(c, bar_col, .92)
+                    c.fill()
+                # 3h (180m) daily target tick
+                tx = bx + bw * (180.0 / 240.0)
+                color(c, WHITE, .5)
+                c.set_line_width(1)
+                c.move_to(tx, 425)
+                c.line_to(tx, 431)
+                c.stroke()
+
+            f_ahead, y_ahead, both_cnt = syllabus_diff_summary(me_summary["covered"], rv.get("covered") or [])
+            my_root_cov = len([k for k in me_summary["covered"] if " / " not in k.split("\n", 1)[-1]])
+            rv_root_cov = len([k for k in (rv.get("covered") or []) if " / " not in k.split("\n", 1)[-1]])
+            self.text(c, f"SYLLABUS  You {my_root_cov} · {rname} {rv_root_cov}   ·   14d green: {me_summary['earned_14d']} vs {rv.get('earned_14d', 0)}",
+                      20, 436, 7.6, WHITE, "Normal", width=305)
+            if f_ahead:
+                shown = ", ".join(f_ahead[:3]) + (f" +{len(f_ahead)-3}" if len(f_ahead) > 3 else "")
+                self.text(c, f"{rname} ahead: {shown}", 20, 452, 7.8, AMBER, "Bold", width=305)
+            elif y_ahead:
+                shown = ", ".join(y_ahead[:3]) + (f" +{len(y_ahead)-3}" if len(y_ahead) > 3 else "")
+                self.text(c, f"You lead: {shown}", 20, 452, 7.8, GREEN, "Bold", width=305)
+            else:
+                self.text(c, f"Syllabus tied ({both_cnt} covered together) · click for full diff", 20, 452, 7.6, MUTED, width=305)
+        else:
+            rc = (self.cfg.get("room_code") or "").strip()
+            self.text(c, f"RIVAL ROOM · {rc}" if rc else "RIVAL TRACKER · NOT LINKED", 20, 394, 8, GREEN if rc else MUTED, "Bold", width=240)
+            self.button(c, "OPEN ↗", 268, 390, 57, 19, self.show_rivals, accent=GREEN if rc else None, hint="Open Rival Tracker & Room Code")
+            self.text(c, "Waiting for your friend to sync…" if rc else "Share a Room Code to race head-to-head", 20, 417, 9.5, WHITE, "Bold", width=304)
+            self.text(c, "Hours, weekly race & syllabus diff appear right here automatically.", 20, 439, 7.8, MUTED, width=304)
+        self.hits.append((10, 384, 324, 88, self.show_rivals, "Click for full Rival Scoreboard & Syllabus Diff"))
+
+        # ── Heatmap panel (y=478..604) ──
+        self.panel(c, 478, 126)
         active = sum(1 for d, s in all_days.items() if shade(s) > 0 and str(today - timedelta(days=181)) <= d <= str(today))
-        self.text(c, "SHOW UP. LEAVE A MARK.", 20, 438, 9, MUTED, "Bold")
-        self.text(c, f"{active} earned days", 236, 440, 8, GREEN)
+        self.text(c, "SHOW UP. LEAVE A MARK.", 20, 487, 8.5, MUTED, "Bold")
+        self.text(c, f"{active} earned days", 236, 488, 8, GREEN)
         start = today - timedelta(days=today.weekday() + 25 * 7)
         previous_month = None
         for col in range(26):
             dt = start + timedelta(days=col * 7)
             if dt.month != previous_month:
-                self.text(c, dt.strftime("%b"), 46 + col * 10.5, 457, 7, MUTED)
+                self.text(c, dt.strftime("%b"), 46 + col * 10.5, 504, 6.8, MUTED)
                 previous_month = dt.month
             for row in range(7):
                 day = dt + timedelta(days=row)
-                x, y = 46 + col * 10.5, 476 + row * 9.7
+                x, y = 46 + col * 10.5, 518 + row * 8.4
                 seconds = all_days.get(str(day), 0)
-                rounded(c, x, y, 8, 7.5, 1.7)
+                rounded(c, x, y, 7.8, 6.6, 1.5)
                 color(c, COLORS[shade(seconds)], .25 if day > today else 1)
                 c.fill()
                 if day == today:
-                    rounded(c, x - 1, y - 1, 10, 9.5, 2)
+                    rounded(c, x - 1, y - 1, 9.8, 8.6, 1.8)
                     color(c, GREEN, .9)
                     c.set_line_width(.8)
                     c.stroke()
                 if day <= today:
-                    self.heat_boxes.append((x, y, 9, 9, day, seconds))
+                    self.heat_boxes.append((x, y, 9, 8.4, day, seconds))
         for row, label in [(0, "M"), (2, "W"), (4, "F")]:
-            self.text(c, label, 23, 474 + row * 9.7, 7, MUTED)
-        self.text(c, "<1h", 215, 549, 7, MUTED)
+            self.text(c, label, 23, 516 + row * 8.4, 6.8, MUTED)
+        self.text(c, "<1h", 215, 584, 7, MUTED)
         for i, cl in enumerate(COLORS):
-            rounded(c, 239 + i * 12, 550, 9, 7, 1.5)
+            rounded(c, 239 + i * 12, 585, 9, 6.8, 1.5)
             color(c, cl)
             c.fill()
-        self.text(c, "4h", 303, 549, 7, MUTED)
-        self.hits.append((20, 454, 305, 91, self.history, "Click for daily subject totals and submissions"))
+        self.text(c, "4h", 303, 584, 7, MUTED)
+        self.hits.append((20, 502, 305, 80, self.history, "Click for daily subject totals and submissions"))
 
-        # ── 14-day Trend Graph panel ──
-        self.panel(c, 577, 116)
-        self.text(c, "TIME / LAST 14 DAYS", 20, 589, 9, MUTED, "Bold")
+        # ── 14-day Trend Graph panel (y=610..702) ──
+        self.panel(c, 610, 92)
+        self.text(c, "TIME / LAST 14 DAYS", 20, 619, 8.5, MUTED, "Bold")
         self.button(c, "ALL" if self.chart_subject is None else ("TOPIC" if self.chart_topic is not None else "SUBJ"),
-                    268, 585, 57, 23, self.toggle_chart,
+                    268, 616, 57, 20, self.toggle_chart,
                     hint="Cycle graph: all study / selected subject / selected topic")
         series = self.ledger.days(self.chart_subject, self.chart_topic)
-        left, top, bottom, right = 46, 616, 667, 315
+        left, top, bottom, right = 46, 641, 681, 315
         for hours in (0, 2, 4):
             y = bottom - (bottom - top) * hours / 4
             color(c, "#94b7a4", .18)
@@ -523,7 +590,7 @@ class Widget(Gtk.Window):
             c.move_to(left, y)
             c.line_to(right, y)
             c.stroke()
-            self.text(c, f"{hours}h", 22, y - 6, 7, MUTED)
+            self.text(c, f"{hours}h", 22, y - 6, 6.8, MUTED)
         points = []
         for i in range(14):
             dt = today - timedelta(days=13 - i)
@@ -544,10 +611,10 @@ class Widget(Gtk.Window):
         for x, y in points:
             c.arc(x, y, 2, 0, 2 * math.pi)
             c.fill()
-        self.text(c, (today - timedelta(days=13)).strftime("%d %b"), left, 675, 7, MUTED)
-        self.text(c, today.strftime("%d %b"), right - 32, 675, 7, MUTED)
+        self.text(c, (today - timedelta(days=13)).strftime("%d %b"), left, 686, 6.8, MUTED)
+        self.text(c, today.strftime("%d %b"), right - 32, 686, 6.8, MUTED)
 
-        # ── Footer status line (transient self.message is actually shown!) ──
+        # ── Footer status line (y=708..738) ──
         if time.monotonic() < self.message_until and self.message:
             footer_msg = self.message
             footer_col = AMBER if self.break_running else GREEN
@@ -561,19 +628,8 @@ class Widget(Gtk.Window):
         else:
             footer_msg = f"TODAY {today_min}/{budget_min} MIN · 4H CEILING"
             footer_col = GREEN
-        self.text(c, footer_msg, 18, 705, 8.8, footer_col, "Bold", width=312)
-        if live_rivals:
-            r0 = live_rivals[0]
-            rsub = split_topic(r0.get("topic", ""))[0] or short_subject(r0.get("subject", ""))
-            sub_footer = f"● {r0.get('name', 'Friend')} LIVE: {rsub} ({int(r0.get('today_min', 0))}m today)"
-            self.text(c, sub_footer, 18, 723, 7.2, GREEN, "Bold", width=312)
-        elif rivals:
-            r0 = rivals[0]
-            rt = int(r0.get("today_min", 0)) if r0.get("day") == str(today) else 0
-            sub_footer = f"VS {r0.get('name', 'Friend')}: {rt}m today · {r0.get('week_min', 0)/60:.1f}h wk · {len(r0.get('covered') or [])} covered"
-            self.text(c, sub_footer, 18, 723, 7, MUTED, width=312)
-        else:
-            self.text(c, "PYQS ON GATETECH · RECALL → 5M BREAK → LECTURES", 18, 723, 7, MUTED)
+        self.text(c, footer_msg, 18, 708, 8.6, footer_col, "Bold", width=312)
+        self.text(c, "PYQS ON GATETECH · RECALL → 5M BREAK → LECTURES", 18, 725, 6.8, MUTED)
         return False
 
     def click(self, area, event):

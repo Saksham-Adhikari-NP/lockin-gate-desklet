@@ -21,7 +21,7 @@ from study_core import Ledger, CAP, shade
 from study_coach import Coach, KINDS, REASONS, RECALL_LABELS, SOLVE_LABELS, BREAK_MINUTES
 from study_sync import (
     RivalSync, build_payload, generate_room_code, make_member_id,
-    is_live, format_seen, DEFAULT_SYNC_URL,
+    is_live, format_seen, syllabus_diff_summary, DEFAULT_SYNC_URL,
 )
 
 BASE = Path(__file__).resolve().parent
@@ -243,7 +243,7 @@ class FloatingHUD(tk.Toplevel):
 
 
 class LockInDesktop:
-    W, FULL_H, MINI_H = 356, 760, 315
+    W, FULL_H, MINI_H = 356, 760, 282
 
     def __init__(self):
         DATA.mkdir(parents=True, exist_ok=True)
@@ -392,32 +392,32 @@ class LockInDesktop:
         rivals = self.get_rivals()
         live_rivals = [r for r in rivals if is_live(r)]
 
-        # ── Header / Countdown ──
-        rounded_rect(c, 6, 6, self.W - 6, 114, r=14, fill=CARD, outline=CARD_EDGE, width=1)
+        # ── Header / Countdown (y=6..102) ──
+        rounded_rect(c, 6, 6, self.W - 6, 102, r=14, fill=CARD, outline=CARD_EDGE, width=1)
         uname = (self.cfg.get("display_name") or "").strip()
-        c.create_text(20, 22, text="● LOCK IN", anchor="w", fill=AMBER if self.break_running else GREEN,
+        c.create_text(20, 20, text="● LOCK IN", anchor="w", fill=AMBER if self.break_running else GREEN,
                       font=("TkDefaultFont", 10, "bold"))
-        c.create_text(20, 41, text=f"GATE CS 2028" + (f" · {uname}" if uname else ""), anchor="w",
+        c.create_text(20, 38, text="GATE CS 2028" + (f" · {uname}" if uname else ""), anchor="w",
                       fill=MUTED, font=("TkDefaultFont", 8))
-        self._btn(150, 14, 42, 24, "● VS" if live_rivals else "VS", self.show_rivals,
+        self._btn(150, 12, 42, 23, "● VS" if live_rivals else "VS", self.show_rivals,
                   accent=GREEN if live_rivals else (AMBER if rivals else None))
         hud_vis = self.hud.state() != "withdrawn"
-        self._btn(198, 14, 42, 24, "HUD", self.toggle_hud, accent=GREEN if hud_vis else None)
-        self._btn(246, 14, 24, 24, "+" if self.compact else "−", self.toggle_compact)
-        self._btn(276, 14, 24, 24, "⚙", self.show_settings)
-        self._btn(306, 14, 24, 24, "×", self.quit_app)
+        self._btn(198, 12, 42, 23, "HUD", self.toggle_hud, accent=GREEN if hud_vis else None)
+        self._btn(246, 12, 24, 23, "+" if self.compact else "−", self.toggle_compact)
+        self._btn(276, 12, 24, 23, "⚙", self.show_settings)
+        self._btn(306, 12, 24, 23, "×", self.quit_app)
 
-        c.create_text(20, 82, text=f"{days_left:,}", anchor="w", fill=WHITE, font=("TkDefaultFont", 26, "bold"))
-        c.create_text(122, 72, text="DAYS TO GO", anchor="w", fill=GREEN, font=("TkDefaultFont", 9, "bold"))
-        c.create_text(122, 91, text=f"{target.strftime('%d %b %Y')} · 3h target · 4h max", anchor="w",
+        c.create_text(20, 74, text=f"{days_left:,}", anchor="w", fill=WHITE, font=("TkDefaultFont", 25, "bold"))
+        c.create_text(118, 65, text="DAYS TO GO", anchor="w", fill=GREEN, font=("TkDefaultFont", 9, "bold"))
+        c.create_text(118, 83, text=f"{target.strftime('%d %b %Y')} · 3h target · 4h max", anchor="w",
                       fill=MUTED, font=("TkDefaultFont", 8))
 
-        # ── Timer + Subtopic card ──
-        rounded_rect(c, 6, 122, self.W - 6, 302, r=14, fill=CARD, outline=CARD_EDGE, width=1)
+        # ── Timer + Subtopic card (y=108..274) ──
+        rounded_rect(c, 6, 108, self.W - 6, 274, r=14, fill=CARD, outline=CARD_EDGE, width=1)
         subject = self.cfg["subject"]
         topic = self.cfg.get("topic", "")
-        self._btn(18, 132, self.W - 36, 26, f"{subject}  ▾", self._open_subject_menu)
-        self._btn(18, 163, self.W - 36, 24, f"↳  {topic or 'Choose subtopic'}  ▾", self._open_topic_menu)
+        self._btn(18, 117, self.W - 36, 25, f"{subject}  ▾", self._open_subject_menu)
+        self._btn(18, 146, self.W - 36, 23, f"↳  {topic or 'Choose subtopic'}  ▾", self._open_topic_menu)
 
         if self.break_running:
             cap_txt, cap_col = "BREAK · NOT COUNTED", AMBER
@@ -432,28 +432,28 @@ class LockInDesktop:
             cap_txt, cap_col = "READY WHEN YOU ARE", MUTED
             clk_txt, clk_col = fmt_clock(self.elapsed), WHITE
 
-        c.create_text(20, 198, text=cap_txt, anchor="w", fill=cap_col, font=("TkDefaultFont", 7, "bold"))
-        c.create_text(20, 221, text=clk_txt, anchor="w", fill=clk_col, font=("TkFixedFont", 20, "bold"))
-        c.create_line(174, 194, 174, 236, fill=CARD_EDGE, width=1)
+        c.create_text(20, 179, text=cap_txt, anchor="w", fill=cap_col, font=("TkDefaultFont", 7, "bold"))
+        c.create_text(20, 200, text=clk_txt, anchor="w", fill=clk_col, font=("TkFixedFont", 19, "bold"))
+        c.create_line(174, 174, 174, 214, fill=CARD_EDGE, width=1)
 
         leaf, parent = split_topic(topic)
         if self.break_running:
-            c.create_text(183, 198, text="5-MIN BREAK", anchor="w", fill=AMBER, font=("TkDefaultFont", 7, "bold"))
-            c.create_text(183, 214, text="Stand up & hydrate", anchor="w", fill=WHITE, font=("TkDefaultFont", 9, "bold"))
-            c.create_text(183, 229, text="Next: Lectures", anchor="w", fill=AMBER, font=("TkDefaultFont", 7))
+            c.create_text(183, 179, text="5-MIN BREAK", anchor="w", fill=AMBER, font=("TkDefaultFont", 7, "bold"))
+            c.create_text(183, 194, text="Stand up & hydrate", anchor="w", fill=WHITE, font=("TkDefaultFont", 9, "bold"))
+            c.create_text(183, 209, text="Next: Lectures", anchor="w", fill=AMBER, font=("TkDefaultFont", 7))
         else:
-            c.create_text(183, 198, text="SUBTOPIC", anchor="w", fill=MUTED, font=("TkDefaultFont", 7, "bold"))
-            c.create_text(183, 214, text=(leaf or short_subj(subject))[:20], anchor="w", fill=WHITE, font=("TkDefaultFont", 9, "bold"))
+            c.create_text(183, 179, text="SUBTOPIC", anchor="w", fill=MUTED, font=("TkDefaultFont", 7, "bold"))
+            c.create_text(183, 194, text=(leaf or short_subj(subject))[:20], anchor="w", fill=WHITE, font=("TkDefaultFont", 9, "bold"))
             if parent:
                 sub_ctx, sub_col = parent[:23], MUTED
             elif 30 <= today_min < 60:
                 sub_ctx, sub_col = f"{60 - today_min}m to earn green!", GREEN
             else:
                 sub_ctx, sub_col = f"{short_subj(subject)} · {today_min}/{budget_min}m", MUTED
-            c.create_text(183, 229, text=sub_ctx, anchor="w", fill=sub_col, font=("TkDefaultFont", 7))
+            c.create_text(183, 209, text=sub_ctx, anchor="w", fill=sub_col, font=("TkDefaultFont", 7))
 
         # Daily progress bar + 1h green marker
-        bx1, bx2, by = 20, self.W - 20, 243
+        bx1, bx2, by = 20, self.W - 20, 222
         c.create_rectangle(bx1, by, bx2, by + 4, fill=HEAT_COLORS[0], outline="")
         denom = max(3600, max(1, budget_min) * 60)
         frac = max(0.0, min(1.0, total / denom))
@@ -464,23 +464,23 @@ class LockInDesktop:
         c.create_line(mx, by - 2, mx, by + 6, fill=WHITE, width=1.4)
 
         if self.break_running:
-            self._btn(20, 256, 214, 34, "⏭  SKIP BREAK", self.skip_break, primary=True, accent=AMBER)
+            self._btn(20, 234, 214, 32, "⏭  SKIP BREAK", self.skip_break, primary=True, accent=AMBER)
         else:
-            self._btn(20, 256, 214, 34, "Ⅱ  PAUSE & SAVE" if self.running else "▶  START FOCUS", self.toggle, primary=True)
-        self._btn(242, 256, 94, 34, "RATE", self.rate_session)
+            self._btn(20, 234, 214, 32, "Ⅱ  PAUSE & SAVE" if self.running else "▶  START FOCUS", self.toggle, primary=True)
+        self._btn(242, 234, 94, 32, "RATE", self.rate_session)
 
         if self.compact:
             self.hud.sync_visibility()
             return
 
-        # ── Daily Ritual Coach Card ──
-        rounded_rect(c, 6, 310, self.W - 6, 428, r=14, fill=CARD, outline=CARD_EDGE, width=1)
+        # ── Daily Ritual Coach Card (y=280..388) ──
+        rounded_rect(c, 6, 280, self.W - 6, 388, r=14, fill=CARD, outline=CARD_EDGE, width=1)
         plan = self.coach.plan()
         pending = plan["pending"]
         task = next((t for t in plan["tasks"] if t.get("startable", True)), None)
         due_count = plan.get("due_count", 0)
         if pending:
-            r_title, r_name, r_sub = "RATE THE LAST SESSION", pending["topic"], "Basics + solving. Keeps queue accurate."
+            r_title, r_name, r_sub = "RATE THE LAST SESSION", pending["topic"], "Basics + solving + question count."
             p_lbl, p_acc, p_act = "RATE NOW", GREEN, self.rate_session
         elif self.break_running:
             r_title = "BREAK IN PROGRESS · NOT COUNTED"
@@ -508,51 +508,108 @@ class LockInDesktop:
             r_sub = "Adjust available time in PLAN if needed."
             p_lbl, p_acc, p_act = "PLAN", GREEN, self.show_plan
 
-        c.create_text(20, 326, text=r_title[:36], anchor="w", fill=p_acc, font=("TkDefaultFont", 8, "bold"))
+        c.create_text(20, 294, text=r_title[:36], anchor="w", fill=p_acc, font=("TkDefaultFont", 8, "bold"))
         if due_count:
-            self._btn(282, 316, 54, 20, f"{due_count} DUE", self.show_plan, accent=AMBER)
-        c.create_text(20, 349, text=r_name[:34], anchor="w", fill=WHITE, font=("TkDefaultFont", 11, "bold"))
-        c.create_text(20, 369, text=r_sub[:48], anchor="w", fill=MUTED, font=("TkDefaultFont", 8))
-        self._btn(20, 388, 118, 28, p_lbl, p_act, primary=True, accent=p_acc)
-        self._btn(144, 388, 56, 28, "PLAN", self.show_plan)
-        self._btn(206, 388, 52, 28, "PYQ ↗", self.open_gatetech_pyqs)
+            self._btn(282, 286, 54, 19, f"{due_count} DUE", self.show_plan, accent=AMBER)
+        c.create_text(20, 315, text=r_name[:34], anchor="w", fill=WHITE, font=("TkDefaultFont", 10, "bold"))
+        c.create_text(20, 333, text=r_sub[:48], anchor="w", fill=MUTED, font=("TkDefaultFont", 8))
+        self._btn(20, 352, 118, 26, p_lbl, p_act, primary=True, accent=p_acc)
+        self._btn(144, 352, 56, 26, "PLAN", self.show_plan)
+        self._btn(206, 352, 52, 26, "PYQ ↗", self.open_gatetech_pyqs)
         cov = self.coach.covered(subject, topic)
-        self._btn(264, 388, 72, 28, ("✓ " if cov else "□ ") + "Done", self.toggle_covered)
+        self._btn(264, 352, 72, 26, ("✓ " if cov else "□ ") + "Done", self.toggle_covered)
 
-        # ── Heatmap Card ──
-        rounded_rect(c, 6, 436, self.W - 6, 582, r=14, fill=CARD, outline=CARD_EDGE, width=1)
+        # ── Always-Visible Rival Card (y=394..486) ──
+        rounded_rect(c, 6, 394, self.W - 6, 486, r=14, fill=CARD, outline=CARD_EDGE, width=1)
         all_days = self.ledger.days()
+        me_summary = build_payload(self.ledger, self.coach, self.running, self.break_running,
+                                   self.current_task, self.cfg.get("display_name") or "You")
+        if rivals:
+            rv = live_rivals[0] if live_rivals else rivals[0]
+            rname = (rv.get("name") or "Friend").strip().split()[0][:12]
+            if is_live(rv):
+                rsub = split_topic(rv.get("topic", ""))[0] or short_subj(rv.get("subject", ""))
+                hdr_txt, hdr_col = f"● {rname.upper()} · LIVE: {rsub}", GREEN
+            elif rv.get("on_break"):
+                hdr_txt, hdr_col = f"● {rname.upper()} · 5M BREAK", AMBER
+            else:
+                hdr_txt, hdr_col = f"VS {rname.upper()} · seen {format_seen(rv.get('updated_at'))}", MUTED
+            c.create_text(20, 408, text=hdr_txt[:34], anchor="w", fill=hdr_col, font=("TkDefaultFont", 8, "bold"))
+            self._btn(282, 400, 54, 19, "DIFF ↗", self.show_rivals, accent=GREEN if is_live(rv) else None)
+
+            my_t = int(me_summary["today_min"])
+            my_wk = me_summary["week_min"] / 60.0
+            rv_t = int(rv.get("today_min", 0)) if rv.get("day") == str(today) else 0
+            rv_wk = float(rv.get("week_min", 0)) / 60.0
+            c.create_text(20, 427, text=f"YOU {my_t}m · {my_wk:.1f}h wk", anchor="w", fill=GREEN, font=("TkDefaultFont", 8, "bold"))
+            c.create_text(182, 427, text=f"{rname.upper()} {rv_t}m · {rv_wk:.1f}h wk", anchor="w", fill=AMBER, font=("TkDefaultFont", 8, "bold"))
+
+            for bx, val_m, bcol in [(20, my_t, GREEN), (182, rv_t, AMBER)]:
+                bw = 152
+                c.create_rectangle(bx, 437, bx + bw, 441, fill=HEAT_COLORS[0], outline="")
+                rf = max(0.0, min(1.0, val_m / 240.0))
+                if rf > 0.005:
+                    c.create_rectangle(bx, 437, bx + max(4, bw * rf), 441, fill=bcol, outline="")
+                tx = bx + bw * (180.0 / 240.0)
+                c.create_line(tx, 435, tx, 443, fill=WHITE, width=1)
+
+            f_ahead, y_ahead, both_cnt = syllabus_diff_summary(me_summary["covered"], rv.get("covered") or [])
+            my_rcov = len([k for k in me_summary["covered"] if " / " not in k.split("\n", 1)[-1]])
+            rv_rcov = len([k for k in (rv.get("covered") or []) if " / " not in k.split("\n", 1)[-1]])
+            c.create_text(20, 455, text=f"SYLLABUS  You {my_rcov} · {rname} {rv_rcov}  ·  14d green: {me_summary['earned_14d']} vs {rv.get('earned_14d', 0)}",
+                          anchor="w", fill=WHITE, font=("TkDefaultFont", 7.5))
+            if f_ahead:
+                shown = ", ".join(f_ahead[:3]) + (f" +{len(f_ahead)-3}" if len(f_ahead) > 3 else "")
+                c.create_text(20, 472, text=f"{rname} ahead: {shown}"[:46], anchor="w", fill=AMBER, font=("TkDefaultFont", 8, "bold"))
+            elif y_ahead:
+                shown = ", ".join(y_ahead[:3]) + (f" +{len(y_ahead)-3}" if len(y_ahead) > 3 else "")
+                c.create_text(20, 472, text=f"You lead: {shown}"[:46], anchor="w", fill=GREEN, font=("TkDefaultFont", 8, "bold"))
+            else:
+                c.create_text(20, 472, text=f"Syllabus tied ({both_cnt} shared) · click for full diff", anchor="w", fill=MUTED, font=("TkDefaultFont", 7.5))
+        else:
+            rc = (self.cfg.get("room_code") or "").strip()
+            c.create_text(20, 410, text=f"RIVAL ROOM · {rc}" if rc else "RIVAL TRACKER · NOT LINKED",
+                          anchor="w", fill=GREEN if rc else MUTED, font=("TkDefaultFont", 8, "bold"))
+            self._btn(278, 401, 58, 20, "OPEN ↗", self.show_rivals, accent=GREEN if rc else None)
+            c.create_text(20, 434, text="Waiting for friend to sync…" if rc else "Enter a Room Code to race head-to-head",
+                          anchor="w", fill=WHITE, font=("TkDefaultFont", 9, "bold"))
+            c.create_text(20, 456, text="Hours, weekly race & syllabus diff show here automatically.",
+                          anchor="w", fill=MUTED, font=("TkDefaultFont", 7.5))
+        self._hits.append((10, 394, self.W - 10, 486, self.show_rivals))
+
+        # ── Heatmap Card (y=492..620) ──
+        rounded_rect(c, 6, 492, self.W - 6, 620, r=14, fill=CARD, outline=CARD_EDGE, width=1)
         active_days = sum(1 for d, s in all_days.items() if shade(s) > 0 and str(today - timedelta(days=181)) <= d <= str(today))
-        c.create_text(20, 452, text="SHOW UP. LEAVE A MARK.", anchor="w", fill=MUTED, font=("TkDefaultFont", 8, "bold"))
-        c.create_text(self.W - 20, 452, text=f"{active_days} earned days", anchor="e", fill=GREEN, font=("TkDefaultFont", 8, "bold"))
+        c.create_text(20, 506, text="SHOW UP. LEAVE A MARK.", anchor="w", fill=MUTED, font=("TkDefaultFont", 8, "bold"))
+        c.create_text(self.W - 20, 506, text=f"{active_days} earned days", anchor="e", fill=GREEN, font=("TkDefaultFont", 8, "bold"))
         start = today - timedelta(days=today.weekday() + 25 * 7)
         prev_m = None
         for col in range(26):
             dt = start + timedelta(days=col * 7)
             if dt.month != prev_m:
-                c.create_text(44 + col * 11, 470, text=dt.strftime("%b"), anchor="w", fill=MUTED, font=("TkDefaultFont", 7))
+                c.create_text(44 + col * 11, 521, text=dt.strftime("%b"), anchor="w", fill=MUTED, font=("TkDefaultFont", 7))
                 prev_m = dt.month
             for row in range(7):
                 day = dt + timedelta(days=row)
-                x, y = 44 + col * 11, 482 + row * 10
+                x, y = 44 + col * 11, 532 + row * 8.8
                 sec = all_days.get(str(day), 0)
                 col_hex = HEAT_COLORS[shade(sec)] if day <= today else "#182420"
-                c.create_rectangle(x, y, x + 8, y + 8, fill=col_hex, outline=GREEN if day == today else "", width=1 if day == today else 0)
+                c.create_rectangle(x, y, x + 8, y + 6.8, fill=col_hex, outline=GREEN if day == today else "", width=1 if day == today else 0)
         for row, lbl in [(0, "M"), (2, "W"), (4, "F")]:
-            c.create_text(22, 486 + row * 10, text=lbl, anchor="w", fill=MUTED, font=("TkDefaultFont", 7))
-        c.create_text(226, 566, text="<1h", anchor="w", fill=MUTED, font=("TkDefaultFont", 7))
+            c.create_text(22, 535 + row * 8.8, text=lbl, anchor="w", fill=MUTED, font=("TkDefaultFont", 7))
+        c.create_text(226, 605, text="<1h", anchor="w", fill=MUTED, font=("TkDefaultFont", 7))
         for i, cl in enumerate(HEAT_COLORS):
-            c.create_rectangle(250 + i * 12, 562, 259 + i * 12, 570, fill=cl, outline="")
-        c.create_text(314, 566, text="4h", anchor="w", fill=MUTED, font=("TkDefaultFont", 7))
-        self._hits.append((20, 468, self.W - 20, 560, self.show_syllabus))
+            c.create_rectangle(250 + i * 12, 601, 259 + i * 12, 608, fill=cl, outline="")
+        c.create_text(314, 605, text="4h", anchor="w", fill=MUTED, font=("TkDefaultFont", 7))
+        self._hits.append((20, 518, self.W - 20, 598, self.show_syllabus))
 
-        # ── 14-day Graph Card ──
-        rounded_rect(c, 6, 590, self.W - 6, 706, r=14, fill=CARD, outline=CARD_EDGE, width=1)
-        c.create_text(20, 606, text="TIME / LAST 14 DAYS", anchor="w", fill=MUTED, font=("TkDefaultFont", 8, "bold"))
+        # ── 14-day Graph Card (y=626..722) ──
+        rounded_rect(c, 6, 626, self.W - 6, 722, r=14, fill=CARD, outline=CARD_EDGE, width=1)
+        c.create_text(20, 640, text="TIME / LAST 14 DAYS", anchor="w", fill=MUTED, font=("TkDefaultFont", 8, "bold"))
         g_lbl = "ALL" if self.chart_subject is None else ("TOPIC" if self.chart_topic is not None else "SUBJ")
-        self._btn(278, 596, 58, 22, g_lbl, self.toggle_chart)
+        self._btn(278, 631, 58, 20, g_lbl, self.toggle_chart)
         series = self.ledger.days(self.chart_subject, self.chart_topic)
-        left, top, bottom, right = 46, 628, 680, self.W - 22
+        left, top, bottom, right = 46, 658, 700, self.W - 22
         for hrs in (0, 2, 4):
             y = bottom - (bottom - top) * hrs / 4
             c.create_line(left, y, right, y, fill=CARD_EDGE, width=1)
@@ -566,10 +623,10 @@ class LockInDesktop:
             c.create_line(pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1], fill=GREEN, width=2)
         for x, y in pts:
             c.create_oval(x - 2, y - 2, x + 2, y + 2, fill=GREEN, outline="")
-        c.create_text(left, 692, text=(today - timedelta(days=13)).strftime("%d %b"), anchor="w", fill=MUTED, font=("TkDefaultFont", 7))
-        c.create_text(right, 692, text=today.strftime("%d %b"), anchor="e", fill=MUTED, font=("TkDefaultFont", 7))
+        c.create_text(left, 711, text=(today - timedelta(days=13)).strftime("%d %b"), anchor="w", fill=MUTED, font=("TkDefaultFont", 7))
+        c.create_text(right, 711, text=today.strftime("%d %b"), anchor="e", fill=MUTED, font=("TkDefaultFont", 7))
 
-        # ── Footer + Live Rival Strip ──
+        # ── Footer ──
         if time.monotonic() < self.message_until and self.message:
             f_txt, f_col = self.message, AMBER if self.break_running else GREEN
         elif total >= CAP:
@@ -578,21 +635,8 @@ class LockInDesktop:
             f_txt, f_col = f"TODAY {today_min}/{budget_min} MIN · {max(1, math.ceil((3600 - total)/60))}M TO GREEN", GREEN
         else:
             f_txt, f_col = f"TODAY {today_min}/{budget_min} MIN · 4H CEILING", GREEN
-        c.create_text(18, 722, text=f_txt[:46], anchor="w", fill=f_col, font=("TkDefaultFont", 8, "bold"))
-
-        if live_rivals:
-            r0 = live_rivals[0]
-            rsub = split_topic(r0.get("topic", ""))[0] or short_subj(r0.get("subject", ""))
-            r_line = f"● {r0.get('name', 'Friend')} LIVE: {rsub} ({int(r0.get('today_min', 0))}m)"
-            c.create_text(18, 742, text=r_line[:48], anchor="w", fill=GREEN, font=("TkDefaultFont", 7, "bold"))
-        elif rivals:
-            r0 = rivals[0]
-            rt = int(r0.get("today_min", 0)) if r0.get("day") == str(today) else 0
-            r_line = f"VS {r0.get('name', 'Friend')}: {rt}m today · {r0.get('week_min', 0)/60:.1f}h wk · {len(r0.get('covered') or [])} covered"
-            c.create_text(18, 742, text=r_line[:52], anchor="w", fill=MUTED, font=("TkDefaultFont", 7))
-        else:
-            c.create_text(18, 742, text="Click VS above to share a Room Code with a friend", anchor="w", fill=MUTED, font=("TkDefaultFont", 7))
-        self._hits.append((12, 712, self.W - 12, 756, self.show_rivals))
+        c.create_text(18, 735, text=f_txt[:46], anchor="w", fill=f_col, font=("TkDefaultFont", 8, "bold"))
+        c.create_text(18, 750, text="PYQS ON GATETECH · RECALL → 5M BREAK → LECTURES", anchor="w", fill=MUTED, font=("TkDefaultFont", 7))
         self.hud.sync_visibility()
 
     # ── Events & Timer loop ──
@@ -963,13 +1007,13 @@ class LockInDesktop:
         activity = pending["activity"] if pending else "study"
         offer_break = (activity == "recall" and not self.coach.break_done())
 
-        dlg = self._modal("Rate this session" + (" · required" if force else ""), 520, 390)
+        dlg = self._modal("Rate this session" + (" · required" if force else ""), 540, 445)
         dlg.grab_set()
         if force:
             dlg.protocol("WM_DELETE_WINDOW", lambda: None)
         tk.Label(dlg, text=f"{subject} → {topic}", bg=CARD, fg=GREEN, font=("TkDefaultFont", 11, "bold")).pack(anchor="w", padx=16, pady=(14, 2))
         mins = (pending["seconds"] / 60) if pending else 0
-        tk.Label(dlg, text=f"{mins:.1f} tracked min · {KINDS.get(activity, 'Study')}", bg=CARD, fg=MUTED).pack(anchor="w", padx=16, pady=(0, 10))
+        tk.Label(dlg, text=f"{mins:.1f} tracked min · {KINDS.get(activity, 'Study')}", bg=CARD, fg=MUTED).pack(anchor="w", padx=16, pady=(0, 8))
 
         r_var = tk.IntVar(value=-99)
         a_var = tk.IntVar(value=-99)
@@ -988,15 +1032,47 @@ class LockInDesktop:
                   [(-1, "Not tried"), (0, "Stuck"), (1, "With hints"), (2, "Alone"), (3, "Easy")])
 
         obs_row = tk.Frame(dlg, bg=CARD)
-        obs_row.pack(fill="x", padx=16, pady=(10, 4))
+        obs_row.pack(fill="x", padx=16, pady=(8, 4))
         tk.Label(obs_row, text="Main obstacle:", bg=CARD, fg=WHITE).pack(side="left")
         obs_var = tk.StringVar(value="None")
         obs_rev = {v: k for k, v in REASONS.items()}
         ttk.Combobox(obs_row, textvariable=obs_var, values=list(REASONS.values()), state="readonly", width=24).pack(side="left", padx=8)
 
+        # Required Question Count (always visible!)
+        q_box = tk.Frame(dlg, bg=BG, highlightbackground=CARD_EDGE, highlightthickness=1)
+        q_box.pack(fill="x", padx=16, pady=(6, 4))
+        tk.Label(q_box, text="Questions solved (required · enter 0 & 0 only if Not tried):",
+                 bg=BG, fg=GREEN, font=("TkDefaultFont", 8, "bold")).pack(anchor="w", padx=8, pady=(6, 4))
+        q_row = tk.Frame(q_box, bg=BG)
+        q_row.pack(fill="x", padx=8, pady=(0, 8))
+        tk.Label(q_row, text="Attempted:", bg=BG, fg=WHITE).pack(side="left")
+        e_att = tk.Entry(q_row, bg=CARD, fg=WHITE, insertbackground=GREEN, width=8)
+        e_att.pack(side="left", padx=(4, 12))
+        tk.Label(q_row, text="Correct unaided:", bg=BG, fg=WHITE).pack(side="left")
+        e_cor = tk.Entry(q_row, bg=CARD, fg=WHITE, insertbackground=GREEN, width=8)
+        e_cor.pack(side="left", padx=(4, 10))
+        acc_var = tk.StringVar(value="")
+        tk.Label(q_row, textvariable=acc_var, bg=BG, fg=GREEN, font=("TkDefaultFont", 9, "bold")).pack(side="left")
+
+        def update_acc(*_):
+            try:
+                av = int(e_att.get().strip())
+                cv = int(e_cor.get().strip())
+                if av > 0 and 0 <= cv <= av:
+                    acc_var.set(f"→ {round(100 * cv / av)}%")
+                elif av == 0 and cv == 0:
+                    acc_var.set("→ 0 qns")
+                else:
+                    acc_var.set("")
+            except ValueError:
+                acc_var.set("")
+
+        e_att.bind("<KeyRelease>", update_acc)
+        e_cor.bind("<KeyRelease>", update_acc)
+
         cov_var = tk.BooleanVar(value=self.coach.covered(subject, topic))
         tk.Checkbutton(dlg, text="✓ Mark this topic as Covered", variable=cov_var, bg=CARD, fg=GREEN,
-                       selectcolor=BTN_HOVER, activebackground=CARD, activeforeground=GREEN).pack(anchor="w", padx=16, pady=8)
+                       selectcolor=BTN_HOVER, activebackground=CARD, activeforeground=GREEN).pack(anchor="w", padx=16, pady=6)
 
         err_lbl = tk.Label(dlg, text="", bg=CARD, fg=AMBER)
         err_lbl.pack(anchor="w", padx=16)
@@ -1006,6 +1082,26 @@ class LockInDesktop:
             if rv == -99 or av == -99:
                 err_lbl.config(text="Pick one option in each of the two rows.")
                 return
+            raw_at, raw_co = e_att.get().strip(), e_cor.get().strip()
+            if not raw_at or not raw_co:
+                err_lbl.config(text="Enter Attempted and Correct unaided (0 and 0 only if Not tried).")
+                return
+            try:
+                at_val, co_val = int(raw_at), int(raw_co)
+            except ValueError:
+                err_lbl.config(text="Question counts must be whole numbers.")
+                return
+            if at_val < 0 or co_val < 0 or co_val > at_val:
+                err_lbl.config(text="Correct must be between 0 and Attempted.")
+                return
+            if av >= 0 and at_val < 1:
+                err_lbl.config(text="Enter at least 1 attempted question when rating solving.")
+                return
+            if av < 0 and at_val > 0:
+                err_lbl.config(text="Rate solving (Stuck / Hints / Alone / Easy) since you attempted questions.")
+                return
+            at = at_val if at_val > 0 else None
+            co = co_val if at_val > 0 else None
             why = obs_rev.get(obs_var.get(), "none")
             if why == "none" and rv == 0:
                 why = "memory"
@@ -1013,7 +1109,7 @@ class LockInDesktop:
                 err_lbl.config(text="Pick the main obstacle.")
                 return
             try:
-                self.coach.rate(subject, topic, rv, av, why, cov_var.get(), None, None,
+                self.coach.rate(subject, topic, rv, av, why, cov_var.get(), at, co,
                                 pending["sessions"] if pending else [], activity=activity)
             except ValueError as exc:
                 err_lbl.config(text=str(exc))
@@ -1231,15 +1327,19 @@ class LockInDesktop:
             my_st = f"🟢 {me['topic'] or me['subject']}" if me["active"] else ("🟡 Break" if me["on_break"] else "Idle")
             sc_tree.insert("", "end", values=(
                 me["name"] + " (You)", my_st,
-                f"{me['today_min']:.0f} / {me['goal_min']}m", f"{me['week_min']/60:.1f} h",
+                f"{me['today_min']:.0f}/{me['goal_min']}m" + (f" · {me['today_q']}q" if me.get("today_q") else ""),
+                f"{me['week_min']/60:.1f}h" + (f" · {me['week_q']}q" if me.get("week_q") else ""),
                 f"{me['earned_14d']} / 14", f"{len(me['covered'])} ({len(me['verified'])} ★)",
             ))
             for rv in rivals:
                 st = f"🟢 {rv.get('topic') or rv.get('subject')}" if is_live(rv) else f"Seen {format_seen(rv.get('updated_at'))}"
                 rt = rv.get("today_min", 0) if rv.get("day") == me["day"] else 0
+                rtq = rv.get("today_q", 0) if rv.get("day") == me["day"] else 0
+                rwq = rv.get("week_q", 0)
                 sc_tree.insert("", "end", values=(
                     rv.get("name", "Friend"), st,
-                    f"{rt:.0f} / {rv.get('goal_min', 180)}m", f"{rv.get('week_min', 0)/60:.1f} h",
+                    f"{rt:.0f}/{rv.get('goal_min', 180)}m" + (f" · {rtq}q" if rtq else ""),
+                    f"{rv.get('week_min', 0)/60:.1f}h" + (f" · {rwq}q" if rwq else ""),
                     f"{rv.get('earned_14d', 0)} / 14", f"{len(rv.get('covered') or [])} ({len(rv.get('verified') or [])} ★)",
                 ))
 

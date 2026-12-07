@@ -45,7 +45,7 @@ def rate_session(host, force=False):
     activity = pending['activity'] if pending else 'study'
     offer_break = (activity == 'recall' and not host.coach.break_done())
     dlg = Gtk.Dialog(title='Rate this session · required' if force else 'How did it go? · 10-second check', modal=True)
-    dlg.set_default_size(580, 445)
+    dlg.set_default_size(580, 485)
     dlg.set_keep_above(True)
     if force:
         # Stopping is a checkpoint, not an exit: the dialog cannot be dismissed without a rating.
@@ -82,18 +82,39 @@ def rate_session(host, force=False):
     covered = Gtk.CheckButton(label='✓ I have covered this topic')
     covered.set_active(host.coach.covered(subject, topic))
     box.pack_start(covered, False, False, 0)
-    expander = Gtk.Expander(label='Question count (optional — tracks accuracy)')
-    counts = Gtk.Box(spacing=10)
+
+    q_frame = Gtk.Frame(label='Questions solved (required · enter 0 / 0 only if pure lecture with no questions)')
+    q_box = Gtk.Box(spacing=10)
+    q_box.set_border_width(8)
     attempted = Gtk.Entry()
-    attempted.set_placeholder_text('Attempted')
-    attempted.set_width_chars(9)
+    attempted.set_placeholder_text('Attempted (e.g. 10)')
+    attempted.set_width_chars(14)
     correct = Gtk.Entry()
-    correct.set_placeholder_text('Correct unaided')
-    correct.set_width_chars(12)
-    counts.pack_start(attempted, True, True, 0)
-    counts.pack_start(correct, True, True, 0)
-    expander.add(counts)
-    box.pack_start(expander, False, False, 0)
+    correct.set_placeholder_text('Correct unaided (e.g. 7)')
+    correct.set_width_chars(16)
+    acc_preview = label('')
+    def update_acc(*_):
+        try:
+            a_v = int(attempted.get_text().strip())
+            c_v = int(correct.get_text().strip())
+            if a_v > 0 and 0 <= c_v <= a_v:
+                acc_preview.set_text(f'→ {round(100 * c_v / a_v)}%')
+            elif a_v == 0 and c_v == 0:
+                acc_preview.set_text('→ no questions')
+            else:
+                acc_preview.set_text('')
+        except ValueError:
+            acc_preview.set_text('')
+    attempted.connect('changed', update_acc)
+    correct.connect('changed', update_acc)
+    q_box.pack_start(label('Attempted:'), False, False, 0)
+    q_box.pack_start(attempted, False, False, 0)
+    q_box.pack_start(label('Correct unaided:'), False, False, 0)
+    q_box.pack_start(correct, False, False, 0)
+    q_box.pack_start(acc_preview, True, True, 0)
+    q_frame.add(q_box)
+    box.pack_start(q_frame, False, False, 0)
+
     box.pack_start(label('Keep mistakes in your physical notes. No writing required here.'), False, False, 0)
     error = label('')
     box.pack_start(error, False, False, 0)
@@ -108,13 +129,24 @@ def rate_session(host, force=False):
             r, a = recall(), application()
             if r is None or a is None:
                 raise ValueError('Tap one answer in each of the two rows.')
+            raw_at = attempted.get_text().strip()
+            raw_co = correct.get_text().strip()
+            if not raw_at or not raw_co:
+                raise ValueError('Enter both Questions Attempted and Correct Unaided (enter 0 and 0 only if Not tried).')
+            at_val, co_val = int(raw_at), int(raw_co)
+            if at_val < 0 or co_val < 0 or co_val > at_val:
+                raise ValueError('Correct must be between 0 and Attempted.')
+            if a >= 0 and at_val < 1:
+                raise ValueError('Enter at least 1 attempted question when rating solving.')
+            if a < 0 and at_val > 0:
+                raise ValueError('Rate solving (Stuck / Hints / Alone / Easy) since you attempted questions.')
+            at = at_val if at_val > 0 else None
+            co = co_val if at_val > 0 else None
             why = reason.get_active_id()
             if why == 'none' and r == 0:
                 why = 'memory'
             if why == 'none' and a in (0, 1) and r != 0:
                 raise ValueError('Choose what got in the way: applying, new pattern, careless or time.')
-            at = int(attempted.get_text()) if attempted.get_text().strip() else None
-            co = int(correct.get_text()) if correct.get_text().strip() else None
             host.coach.rate(subject, topic, r, a, why, covered.get_active(), at, co,
                             pending['sessions'] if pending else [], activity=activity)
             host.set_message('Rating saved. Next task updated.')
@@ -517,8 +549,8 @@ def show_rivals(host):
         my_status = '🟢 Studying: ' + (me['topic'] or me['subject']) if me['active'] else ('🟡 Break' if me['on_break'] else 'Idle')
         score_store.append([
             me['name'] + ' (You)', my_status,
-            f'{me["today_min"]:.0f} / {me["goal_min"]}m (max {me["cap_min"]}m)',
-            f'{me["week_min"]/60:.1f} h',
+            f'{me["today_min"]:.0f}/{me["goal_min"]}m' + (f' · {me["today_q"]}q' if me.get('today_q') else ''),
+            f'{me["week_min"]/60:.1f}h' + (f' · {me["week_q"]}q' if me.get('week_q') else ''),
             f'{me["earned_14d"]} / 14',
             f'{len(me["covered"])} ({len(me["verified"])} ★)',
         ])
@@ -529,12 +561,13 @@ def show_rivals(host):
                 st = '🟡 5m Break'
             else:
                 st = f'Last seen {format_seen(rv.get("updated_at"))}'
-            # Only show today_min if their payload is from today; otherwise 0m today
             rv_today = rv.get('today_min', 0) if rv.get('day') == me['day'] else 0
+            rv_tq = rv.get('today_q', 0) if rv.get('day') == me['day'] else 0
+            rv_wq = rv.get('week_q', 0)
             score_store.append([
                 rv.get('name', 'Friend'), st,
-                f'{rv_today:.0f} / {rv.get("goal_min", 180)}m (max {rv.get("cap_min", 240)}m)',
-                f'{rv.get("week_min", 0)/60:.1f} h',
+                f'{rv_today:.0f}/{rv.get("goal_min", 180)}m' + (f' · {rv_tq}q' if rv_tq else ''),
+                f'{rv.get("week_min", 0)/60:.1f}h' + (f' · {rv_wq}q' if rv_wq else ''),
                 f'{rv.get("earned_14d", 0)} / 14',
                 f'{len(rv.get("covered") or [])} ({len(rv.get("verified") or [])} ★)',
             ])

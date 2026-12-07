@@ -104,7 +104,7 @@ class GateWallpaperDesklet extends Desklet.Desklet {
         this._choices.removeAll();
         let state = this._state;
         let scale = state.scale || 1;
-        this._choiceAnchor.set_position(172 * scale, (kind === 'subject' ? 156 : 183) * scale);
+        this._choiceAnchor.set_position(172 * scale, (kind === 'subject' ? 137 : 163) * scale);
         if (kind === 'subject') {
             for (let subject of state.subjects) {
                 this._choices.addAction((subject === state.subject ? '●  ' : '') + subject, () => {

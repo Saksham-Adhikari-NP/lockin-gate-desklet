@@ -34,8 +34,13 @@ chmod +x install.sh && ./install.sh
 ---
 
 ## Controls at a Glance
-- **`VS`** (top bar) — Head-to-head **Scoreboard**, **Live Studying Status**, **Subject Hours**, and **Side-by-Side Syllabus Diff** (`Friend ahead`, `You ahead`, `Both covered`). Glows green (`● VS`) when your friend is actively studying right now.
+- **Rival Card (always visible on the desklet)** — Shows live studying status, You vs Friend today/weekly race bars, syllabus covered count, 14-day green days, and which specific topics your friend is ahead on at first glance. Click anywhere on it (or **`VS`**) for the full Scoreboard & Syllabus Diff.
 - **`HUD`** (top bar) — Pin/hide the compact always-on-top floating timer pill (auto-shows whenever a study session or 5-min break is running, with your active **subtopic right alongside the timer**).
+- **`RATE`** — Requires **Questions Attempted** & **Correct Unaided** alongside recall/solving ratings (enter `0 / 0` only for pure lectures with no questions).
 - **`PYQ ↗`** — Opens `gatetech.in/gate/pyq` directly without starting a widget timer.
 - **`PLAN`** — Adjust today's time budget (`30m` / `60m` / `3h Normal` / `4h Max` / `Off`), view overdue reviews, or skip a topic for today.
-- **`□ Done` / Syllabus** — Tick covered syllabus topics (synced automatically to your friend's Syllabus Diff!).
+- **`□ Done` / Syllabus** — Tick covered syllabus topics (synced automatically to your friend's Rival Card & Syllabus Diff!).
+
+## Updating Later (keeps your study history)
+- **Git clone:** Run **`UPDATE-WINDOWS.bat`** (Windows) or **`./update.sh`** (Linux) — your local `data/` folder is gitignored and untouched.
+- **ZIP download:** Download the latest ZIP and replace the `.py` / `.js` files while keeping your existing **`data/`** folder.

@@ -65,6 +65,19 @@ def format_seen(updated_at: float | int | None, now_ts: float | None = None) -> 
     return f"{diff // 86400}d ago"
 
 
+def syllabus_diff_summary(my_covered, rival_covered):
+    """Return (friend_ahead_labels, you_ahead_labels, both_count) for root syllabus parts."""
+    def root_only(items):
+        return {k for k in (items or []) if " / " not in k.split("\n", 1)[-1]}
+    mine = root_only(my_covered)
+    theirs = root_only(rival_covered)
+    def label(k):
+        return k.split("\n", 1)[-1]
+    friend_ahead = sorted((label(k) for k in (theirs - mine)))
+    you_ahead = sorted((label(k) for k in (mine - theirs)))
+    return friend_ahead, you_ahead, len(mine & theirs)
+
+
 def build_payload(ledger, coach, running=False, break_running=False, current_task=None, display_name=""):
     """Build a compact (~2 KB) privacy-safe summary payload for rival sync."""
     now = ledger.now()
@@ -110,6 +123,21 @@ def build_payload(ledger, coach, running=False, break_running=False, current_tas
     ):
         subject_min[subj] = round(sec / 60.0)
 
+    # Questions attempted today and this week (count only — accuracy/failures stay private)
+    today_q = 0
+    week_q = 0
+    if coach is not None:
+        row_tq = ledger.db.execute(
+            "SELECT COALESCE(SUM(attempted), 0) FROM coach_ratings WHERE day=? AND attempted IS NOT NULL",
+            (str(today),),
+        ).fetchone()
+        row_wq = ledger.db.execute(
+            "SELECT COALESCE(SUM(attempted), 0) FROM coach_ratings WHERE day>=? AND day<=? AND attempted IS NOT NULL",
+            (str(monday), str(today)),
+        ).fetchone()
+        today_q = int(row_tq[0] or 0)
+        week_q = int(row_wq[0] or 0)
+
     if break_running:
         mode = "break"
     elif running:
@@ -129,6 +157,8 @@ def build_payload(ledger, coach, running=False, break_running=False, current_tas
         "topic": ledger.settings.get("topic", ""),
         "today_min": round(today_sec / 60.0, 1),
         "week_min": round(week_sec / 60.0, 1),
+        "today_q": today_q,
+        "week_q": week_q,
         "earned_14d": earned_14d,
         "cap_min": int(CAP // 60),
         "goal_min": int(ledger.settings.get("goal_minutes", 180)),
