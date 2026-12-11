@@ -7,10 +7,12 @@ gi.require_version("Gdk", "3.0")
 gi.require_version("PangoCairo", "1.0")
 from gi.repository import Gtk, Gdk, Pango, PangoCairo
 from study_coach import KINDS
+from study_sync import is_live
 
-HUD_W, HUD_H = 416, 48
+HUD_W, HUD_H = 446, 50
 GREEN = "#73e4a2"
 AMBER = "#f0b86e"
+RED = "#f06868"
 WHITE = "#eef5f1"
 MUTED = "#a4b8ae"
 
@@ -152,7 +154,8 @@ class HeadsUpHUD(Gtk.Window):
         self.hits.append((x, y, w, h, action, hint))
 
     def sync_visibility(self):
-        active = self.host.running or self.host.break_running
+        is_paused = hasattr(self.host, "has_paused_session") and self.host.has_paused_session()
+        active = self.host.running or self.host.break_running or is_paused
         pinned = bool(self.host.cfg.get("hud_pinned", False))
         enabled = bool(self.host.cfg.get("hud_enabled", True))
         if not active:
@@ -179,70 +182,143 @@ class HeadsUpHUD(Gtk.Window):
         host = self.host
         is_break = host.break_running
         is_run = host.running
-        accent = AMBER if is_break else (GREEN if is_run else MUTED)
+        is_paused = (not is_run and not is_break and hasattr(host, "has_paused_session") and host.has_paused_session())
+        is_ot = host.is_overtime() if hasattr(host, "is_overtime") else False
+        is_brk_ot = host.is_break_overtime() if hasattr(host, "is_break_overtime") else False
+        alert = is_ot or is_brk_ot
+        accent = RED if alert else (AMBER if (is_break or is_paused) else (GREEN if is_run else MUTED))
 
         # Pill glass surface
         _rounded(c, 1, 1, HUD_W - 2, HUD_H - 2, 13)
-        _color(c, "#0e1915", max(0.88, float(host.cfg.get("opacity", 0.85))))
+        _color(c, "#1a1112" if alert else "#0e1915", max(0.88, float(host.cfg.get("opacity", 0.85))))
         c.fill_preserve()
-        _color(c, accent if (is_run or is_break) else "#bddbc9", 0.48 if (is_run or is_break) else 0.22)
-        c.set_line_width(1.1)
+        _color(c, accent if (is_run or is_break or is_paused or alert) else "#bddbc9",
+               0.68 if alert else (0.48 if (is_run or is_break or is_paused) else 0.22))
+        c.set_line_width(1.35 if alert else 1.1)
         c.stroke()
 
-        # Left status indicator dot
-        c.arc(14, 22, 4.2, 0, 2 * math.pi)
-        _color(c, accent, 0.95)
-        c.fill()
+        # Left status indicator light (steady calm red halo when time limit hit — never flashing)
+        if alert:
+            c.arc(15, 23, 8.5, 0, 2 * math.pi)
+            _color(c, RED, 0.28)
+            c.fill()
+            c.arc(15, 23, 4.6, 0, 2 * math.pi)
+            _color(c, "#ff6b6b", 1.0)
+            c.fill()
+        else:
+            c.arc(15, 23, 4.2, 0, 2 * math.pi)
+            _color(c, accent, 0.95)
+            c.fill()
 
-        # Mode badge + timer readout
-        if is_break:
-            mode = "BREAK"
-            clock = format_clock(host.break_remaining, countdown=True)
-            frac = 1.0 - max(0.0, min(1.0, host.break_remaining / max(1.0, host.break_total)))
+        # Mode badge + increasing timer readout
+        if is_brk_ot:
+            mode = f"BREAK · {int(host.break_total//60)}M UP"
+            clock = format_clock(host.break_elapsed(), countdown=False)
+            frac = 1.0
+        elif is_break:
+            mode = f"BREAK · {int(host.break_total//60)}M"
+            clock = format_clock(host.break_elapsed(), countdown=False)
+            frac = max(0.0, min(1.0, host.break_elapsed() / max(1.0, host.break_total)))
+        elif is_ot:
+            kind = host.current_task["kind"] if host.current_task else "study"
+            short_k = {"pyq": "PYQ", "recall": "RECALL", "learn": "LECTURE"}.get(kind, "TIME")
+            mode = f"{short_k} · {int(host.task_target//60)}M UP"
+            clock = format_clock(host.elapsed, countdown=False)
+            frac = 1.0
         elif is_run:
             kind = host.current_task["kind"] if host.current_task else "study"
-            mode = {
+            short_k = {
+                "pyq": "PYQ",
                 "recall": "RECALL",
                 "learn": "LECTURE",
                 "practice": "PRACTICE",
             }.get(kind, "FOCUS")
+            mode = f"{short_k} · {int(host.task_target//60)}M" if host.task_target else short_k
+            clock = format_clock(host.elapsed, countdown=False)
             if host.task_target:
-                clock = format_clock(max(0, host.task_target - host.elapsed), countdown=True)
                 frac = max(0.0, min(1.0, host.elapsed / max(1.0, host.task_target)))
             else:
-                clock = format_clock(host.elapsed, countdown=False)
+                budget_sec = max(3600, host.coach.budget(host.ledger.now().date()) * 60)
+                frac = max(0.0, min(1.0, host.ledger.total() / budget_sec))
+        elif is_paused:
+            ps = host.paused_session
+            tgt = ps.get("target")
+            mode = f"PAUSED · {int(tgt//60)}M" if tgt else "PAUSED"
+            clock = format_clock(ps["elapsed"], countdown=False)
+            if tgt:
+                frac = max(0.0, min(1.0, ps["elapsed"] / max(1.0, tgt)))
+            else:
                 budget_sec = max(3600, host.coach.budget(host.ledger.now().date()) * 60)
                 frac = max(0.0, min(1.0, host.ledger.total() / budget_sec))
         else:
-            mode = "PAUSED"
+            mode = "READY"
             clock = format_clock(host.elapsed, countdown=False)
             budget_sec = max(3600, host.coach.budget(host.ledger.now().date()) * 60)
             frac = max(0.0, min(1.0, host.ledger.total() / budget_sec))
 
-        self._text(c, mode, 24, 6, 7, accent, "Bold", width=86)
-        self._text(c, clock, 24, 17, 13, AMBER if is_break else (WHITE if is_run else MUTED),
-                   "Bold", width=92, family="Ubuntu Mono")
+        self._text(c, mode, 27, 6, 7, accent, "Bold", width=94)
+        self._text(c, clock, 27, 17, 13, RED if alert else (AMBER if (is_break or is_paused) else (WHITE if is_run else MUTED)),
+                   "Bold", width=98, family="Ubuntu Mono")
 
         # Vertical divider
         _color(c, "#bddbc9", 0.2)
         c.set_line_width(1)
-        c.move_to(118, 9)
-        c.line_to(118, 36)
+        c.move_to(127, 9)
+        c.line_to(127, 37)
         c.stroke()
 
-        # Subtopic alongside timer
+        # Optional live opponent badge (top-right of info section) — zero expanding needed!
+        rivals = host.get_rivals() if hasattr(host, "get_rivals") else []
+        live_rv = next((r for r in rivals if is_live(r)), None)
+        rival_badge_w = 0
+        if live_rv:
+            rname = (live_rv.get("name") or "Rival").strip().split()[0][:9]
+            rv_sub = split_topic(live_rv.get("topic", ""))[0] or short_subject(live_rv.get("subject", ""))
+            rv_min = int(live_rv.get("today_min", 0))
+            badge_lbl = f"● {rname}"
+            rival_badge_w = 78
+            bx, by, bw, bh = 282, 6, 76, 17
+            _rounded(c, bx, by, bw, bh, 6)
+            _color(c, GREEN, 0.16)
+            c.fill()
+            self._text(c, badge_lbl, bx + 5, by + 2, 7.2, GREEN, "Bold", width=bw - 8)
+            self.hits.append((bx, by, bw, bh, host.show_rivals,
+                              f"Opponent LIVE: {live_rv.get('name')} · {rv_sub} ({rv_min}m today) — click for diff"))
+
+        # Subtopic / state alongside timer
         subject = host.cfg.get("subject", "")
         topic = host.cfg.get("topic", "")
         leaf, parent = split_topic(topic)
         today_min = int(host.ledger.total() // 60)
         budget_min = host.coach.budget(host.ledger.now().date()) if hasattr(host, "coach") else host.cfg.get("goal_minutes", 180)
-        if is_break:
-            primary = "5-min break · stand up"
+        if is_brk_ot:
+            primary = "Break finished"
+            secondary = "Click ▶ when ready for next task"
+            sec_col = RED
+        elif is_break:
+            primary = "Break · stand up"
             secondary = "Not counted as study time"
+            sec_col = AMBER
+        elif is_ot:
+            primary = leaf or short_subject(subject) or "Time limit reached"
+            secondary = "Time up · finish & log when ready"
+            sec_col = RED
+        elif is_paused:
+            primary = leaf or short_subject(subject) or "Paused session"
+            secondary = "Paused · click ▶ to resume same session"
             sec_col = AMBER
         else:
             primary = leaf or subject or "Choose subtopic"
-            if parent:
+            if not is_run and hasattr(host, "next_step"):
+                nxt = host.next_step()
+                if nxt:
+                    primary = nxt.get("display") or nxt.get("topic") or primary
+                    secondary = f"Next: {nxt['minutes']}m {nxt['label']} · {today_min}/{budget_min}m"
+                    sec_col = GREEN
+                else:
+                    secondary = f"{short_subject(subject)} · {today_min}/{budget_min}m today"
+                    sec_col = MUTED
+            elif parent:
                 secondary = f"{short_subject(subject)} · {parent}"
                 sec_col = MUTED
             elif 30 <= today_min < 60:
@@ -252,29 +328,36 @@ class HeadsUpHUD(Gtk.Window):
                 secondary = f"{short_subject(subject)} · {today_min}/{budget_min}m today"
                 sec_col = MUTED
 
-        self._text(c, primary, 128, 7, 9.5, WHITE, "Bold", width=214)
-        self._text(c, secondary, 128, 24, 7.5, sec_col, "Normal", width=214)
+        self._text(c, primary, 136, 7, 9.3, WHITE, "Bold", width=222 - rival_badge_w)
+        self._text(c, secondary, 136, 25, 7.5, sec_col, "Normal", width=222)
 
-        # Inline buttons: Pause/Resume (or Skip break) and Hide HUD
-        if is_break:
-            self._button(c, "⏭", 348, 9, 28, 26, host.skip_break, "Skip 5-min break and move to lectures", accent=AMBER)
+        # Inline buttons: Action (Finish/Next/Pause/Resume/Start/Skip) and Hide HUD
+        hud_act = host.hud_toggle if hasattr(host, "hud_toggle") else host.toggle
+        if is_brk_ot:
+            self._button(c, "▶", 366, 10, 32, 27, host.finish_break_and_next, "Break over — start next task", accent=RED)
+        elif is_break:
+            self._button(c, "⏭", 366, 10, 32, 27, host.skip_break, "Skip break and advance to next step", accent=AMBER)
+        elif is_ot:
+            self._button(c, "✓", 366, 10, 32, 27, hud_act, "Finish session & open quick check-in", accent=RED)
         elif is_run:
-            self._button(c, "Ⅱ", 348, 9, 28, 26, host.toggle, "Pause & save session", accent=GREEN)
+            self._button(c, "Ⅱ", 366, 10, 32, 27, hud_act, "Pause session (click ▶ to resume same session)", accent=GREEN)
+        elif is_paused:
+            self._button(c, "▶", 366, 10, 32, 27, hud_act, "Resume same paused session", accent=GREEN)
         else:
-            self._button(c, "▶", 348, 9, 28, 26, host.toggle, "Start focus session", accent=GREEN)
-        self._button(c, "×", 381, 9, 24, 26, self._dismiss, "Hide heads-up pill (timer keeps running)")
+            self._button(c, "▶", 366, 10, 32, 27, hud_act, "Start next daily step", accent=GREEN)
+        self._button(c, "×", 404, 10, 28, 27, self._dismiss, "Hide heads-up pill")
 
         # Bottom hairline progress bar
-        bar_x, bar_y, bar_w, bar_h = 12, 41, HUD_W - 24, 3
+        bar_x, bar_y, bar_w, bar_h = 12, 43, HUD_W - 24, 3
         _rounded(c, bar_x, bar_y, bar_w, bar_h, 1.5)
         _color(c, "#24332e", 0.9)
         c.fill()
         if frac > 0.002:
             _rounded(c, bar_x, bar_y, max(3, bar_w * frac), bar_h, 1.5)
-            _color(c, accent, 0.9)
+            _color(c, accent, 0.95)
             c.fill()
         # Show 60-min green marker when displaying daily progress
-        if not is_break and not (is_run and host.task_target):
+        if not is_break and not (is_run and host.task_target) and not alert:
             budget_sec = max(3600, budget_min * 60)
             mark_x = bar_x + bar_w * min(1.0, 3600 / budget_sec)
             _color(c, WHITE, 0.65)
@@ -287,7 +370,8 @@ class HeadsUpHUD(Gtk.Window):
     def _dismiss(self):
         if self.host.cfg.get("hud_pinned", False):
             self.host.ledger.save_settings(hud_pinned=False)
-        if self.host.running or self.host.break_running:
+        is_paused = hasattr(self.host, "has_paused_session") and self.host.has_paused_session()
+        if self.host.running or self.host.break_running or is_paused:
             self.dismissed_for_run = True
         self.hide()
         if hasattr(self.host, "render_frame"):

@@ -18,7 +18,7 @@ import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 
 from study_core import Ledger, CAP, shade
-from study_coach import Coach, KINDS, REASONS, RECALL_LABELS, SOLVE_LABELS, BREAK_MINUTES
+from study_coach import Coach, KINDS, REASONS, RECALL_LABELS, SOLVE_LABELS, DIFFICULTY_LABELS, BREAK_MINUTES
 from study_sync import (
     RivalSync, build_payload, generate_room_code, make_member_id,
     is_live, format_seen, syllabus_diff_summary, DEFAULT_SYNC_URL,
@@ -35,6 +35,7 @@ BTN_HOVER = "#2a453b"
 GREEN = "#73e4a2"
 GREEN_DARK = "#10251a"
 AMBER = "#f0b86e"
+RED = "#f06868"
 WHITE = "#eef5f1"
 MUTED = "#95aca0"
 HEAT_COLORS = ["#22312b", "#1a5c3b", "#268a56", "#42c27a", "#88efac"]
@@ -84,8 +85,8 @@ def rounded_rect(canvas: tk.Canvas, x1, y1, x2, y2, r=10, **kwargs):
 
 
 class FloatingHUD(tk.Toplevel):
-    """Always-on-top compact pill showing timer + active subtopic across apps."""
-    W, H = 416, 48
+    """Always-on-top compact pill showing increasing timer, calm red overtime light & live rival."""
+    W, H = 446, 50
 
     def __init__(self, app: LockInDesktop):
         super().__init__(app.root)
@@ -120,7 +121,8 @@ class FloatingHUD(tk.Toplevel):
         self.geometry(f"{self.W}x{self.H}+{int(hx)}+{int(hy)}")
 
     def sync_visibility(self):
-        active = self.app.running or self.app.break_running
+        is_paused = self.app.has_paused_session()
+        active = self.app.running or self.app.break_running or is_paused
         pinned = bool(self.app.cfg.get("hud_pinned", False))
         enabled = bool(self.app.cfg.get("hud_enabled", True))
         if not active:
@@ -143,35 +145,74 @@ class FloatingHUD(tk.Toplevel):
         app = self.app
         is_brk = app.break_running
         is_run = app.running
-        accent = AMBER if is_brk else (GREEN if is_run else MUTED)
+        is_paused = (not is_run and not is_brk and app.has_paused_session())
+        is_ot = app.is_overtime()
+        is_brk_ot = app.is_break_overtime()
+        alert = is_ot or is_brk_ot
+        accent = RED if alert else (AMBER if (is_brk or is_paused) else (GREEN if is_run else MUTED))
 
-        rounded_rect(c, 1, 1, self.W - 1, self.H - 1, r=12, fill=CARD, outline=accent if (is_run or is_brk) else CARD_EDGE, width=1.2)
-        c.create_oval(10, 17, 19, 26, fill=accent, outline="")
+        rounded_rect(c, 1, 1, self.W - 1, self.H - 1, r=12, fill="#1a1112" if alert else CARD,
+                     outline=accent if (is_run or is_brk or is_paused or alert) else CARD_EDGE, width=1.4 if alert else 1.2)
+        if alert:
+            c.create_oval(6, 14, 24, 32, fill="#3c1b1d", outline="")
+            c.create_oval(10, 18, 20, 28, fill="#ff6b6b", outline="")
+        else:
+            c.create_oval(10, 18, 19, 27, fill=accent, outline="")
 
-        if is_brk:
-            mode = "BREAK"
-            clock = fmt_clock(app.break_remaining, countdown=True)
-            frac = 1.0 - max(0.0, min(1.0, app.break_remaining / max(1.0, app.break_total)))
+        if is_brk_ot:
+            mode = f"BREAK · {int(app.break_total//60)}M UP"
+            clock = fmt_clock(app.break_elapsed(), countdown=False)
+            frac = 1.0
+        elif is_brk:
+            mode = f"BREAK · {int(app.break_total//60)}M"
+            clock = fmt_clock(app.break_elapsed(), countdown=False)
+            frac = max(0.0, min(1.0, app.break_elapsed() / max(1.0, app.break_total)))
+        elif is_ot:
+            kind = app.current_task["kind"] if app.current_task else "study"
+            sk = {"pyq": "PYQ", "recall": "RECALL", "learn": "LECTURE"}.get(kind, "TIME")
+            mode = f"{sk} · {int(app.task_target//60)}M UP"
+            clock = fmt_clock(app.elapsed, countdown=False)
+            frac = 1.0
         elif is_run:
             kind = app.current_task["kind"] if app.current_task else "study"
-            mode = {"recall": "RECALL", "learn": "LECTURE", "practice": "PRACTICE"}.get(kind, "FOCUS")
+            sk = {"pyq": "PYQ", "recall": "RECALL", "learn": "LECTURE", "practice": "PRACTICE"}.get(kind, "FOCUS")
+            mode = f"{sk} · {int(app.task_target//60)}M" if app.task_target else sk
+            clock = fmt_clock(app.elapsed, countdown=False)
             if app.task_target:
-                clock = fmt_clock(max(0, app.task_target - app.elapsed), countdown=True)
                 frac = max(0.0, min(1.0, app.elapsed / max(1.0, app.task_target)))
             else:
-                clock = fmt_clock(app.elapsed, countdown=False)
+                goal_sec = max(3600, app.coach.budget(app.ledger.now().date()) * 60)
+                frac = max(0.0, min(1.0, app.ledger.total() / goal_sec))
+        elif is_paused:
+            ps = app.paused_session
+            tgt = ps.get("target")
+            mode = f"PAUSED · {int(tgt//60)}M" if tgt else "PAUSED"
+            clock = fmt_clock(ps["elapsed"], countdown=False)
+            if tgt:
+                frac = max(0.0, min(1.0, ps["elapsed"] / max(1.0, tgt)))
+            else:
                 goal_sec = max(3600, app.coach.budget(app.ledger.now().date()) * 60)
                 frac = max(0.0, min(1.0, app.ledger.total() / goal_sec))
         else:
-            mode = "PAUSED"
+            mode = "READY"
             clock = fmt_clock(app.elapsed, countdown=False)
             goal_sec = max(3600, app.coach.budget(app.ledger.now().date()) * 60)
             frac = max(0.0, min(1.0, app.ledger.total() / goal_sec))
 
-        c.create_text(25, 11, text=mode, anchor="w", fill=accent, font=("TkDefaultFont", 7, "bold"))
-        c.create_text(25, 28, text=clock, anchor="w", fill=AMBER if is_brk else (WHITE if is_run else MUTED),
+        c.create_text(27, 11, text=mode, anchor="w", fill=accent, font=("TkDefaultFont", 7, "bold"))
+        c.create_text(27, 29, text=clock, anchor="w", fill=RED if alert else (AMBER if (is_brk or is_paused) else (WHITE if is_run else MUTED)),
                       font=("TkFixedFont", 12, "bold"))
-        c.create_line(118, 9, 118, 36, fill=CARD_EDGE, width=1)
+        c.create_line(126, 9, 126, 37, fill=CARD_EDGE, width=1)
+
+        rivals = app.get_rivals()
+        live_rv = next((r for r in rivals if is_live(r)), None)
+        max_chars = 28
+        if live_rv:
+            rname = (live_rv.get("name") or "Rival").strip().split()[0][:9]
+            rounded_rect(c, 282, 6, 358, 23, r=6, fill="#193327", outline="")
+            c.create_text(320, 14, text=f"● {rname}", fill=GREEN, font=("TkDefaultFont", 7, "bold"))
+            self._hits.append((282, 6, 358, 23, app.show_rivals))
+            max_chars = 18
 
         subject = app.cfg.get("subject", "")
         topic = app.cfg.get("topic", "")
@@ -179,45 +220,56 @@ class FloatingHUD(tk.Toplevel):
         today_min = int(app.ledger.total() // 60)
         budget_min = app.coach.budget(app.ledger.now().date())
 
-        if is_brk:
-            p_txt = "5-min break · stand up"
-            s_txt = "Not counted as study time"
-            s_col = AMBER
+        if is_brk_ot:
+            p_txt, s_txt, s_col = "Break finished", "Click ▶ for next task", RED
+        elif is_brk:
+            p_txt, s_txt, s_col = "Break · stand up", "Not counted as study time", AMBER
+        elif is_ot:
+            p_txt = (leaf or short_subj(subject) or "Time limit hit")[:max_chars]
+            s_txt, s_col = "Time up · finish & log when ready", RED
+        elif is_paused:
+            p_txt = (leaf or short_subj(subject) or "Paused")[:max_chars]
+            s_txt, s_col = "Paused · click ▶ to resume same session", AMBER
         else:
-            p_txt = (leaf or subject or "Choose subtopic")[:28]
+            p_txt = (leaf or subject or "Choose subtopic")[:max_chars]
             if parent:
-                s_txt = f"{short_subj(subject)} · {parent}"[:34]
-                s_col = MUTED
+                s_txt, s_col = f"{short_subj(subject)} · {parent}"[:34], MUTED
             elif 30 <= today_min < 60:
-                s_txt = f"{short_subj(subject)} · {60 - today_min}m to green!"
-                s_col = GREEN
+                s_txt, s_col = f"{short_subj(subject)} · {60 - today_min}m to green!", GREEN
             else:
-                s_txt = f"{short_subj(subject)} · {today_min}/{budget_min}m today"
-                s_col = MUTED
+                s_txt, s_col = f"{short_subj(subject)} · {today_min}/{budget_min}m today", MUTED
 
-        c.create_text(127, 15, text=p_txt, anchor="w", fill=WHITE, font=("TkDefaultFont", 9, "bold"))
-        c.create_text(127, 30, text=s_txt, anchor="w", fill=s_col, font=("TkDefaultFont", 7))
+        c.create_text(135, 15, text=p_txt, anchor="w", fill=WHITE, font=("TkDefaultFont", 9, "bold"))
+        c.create_text(135, 31, text=s_txt, anchor="w", fill=s_col, font=("TkDefaultFont", 7))
 
         # Action buttons
-        b1_lbl = "⏭" if is_brk else ("Ⅱ" if is_run else "▶")
-        b1_act = app.skip_break if is_brk else app.toggle
-        rounded_rect(c, 348, 9, 376, 35, r=6, fill=BTN, outline=accent, width=1)
-        c.create_text(362, 22, text=b1_lbl, fill=accent, font=("TkDefaultFont", 9, "bold"))
-        self._hits.append((348, 9, 376, 35, b1_act))
+        if is_brk_ot:
+            b1_lbl, b1_act = "▶", app.finish_break_and_next
+        elif is_brk:
+            b1_lbl, b1_act = "⏭", app.skip_break
+        elif is_ot:
+            b1_lbl, b1_act = "✓", app.hud_toggle
+        elif is_run:
+            b1_lbl, b1_act = "Ⅱ", app.hud_toggle
+        else:
+            b1_lbl, b1_act = "▶", app.hud_toggle
+        rounded_rect(c, 366, 10, 398, 37, r=6, fill=BTN, outline=accent, width=1)
+        c.create_text(382, 23, text=b1_lbl, fill=accent, font=("TkDefaultFont", 9, "bold"))
+        self._hits.append((366, 10, 398, 37, b1_act))
 
-        rounded_rect(c, 382, 9, 406, 35, r=6, fill=BTN, outline="")
-        c.create_text(394, 22, text="×", fill=WHITE, font=("TkDefaultFont", 10, "bold"))
-        self._hits.append((382, 9, 406, 35, self._dismiss))
+        rounded_rect(c, 404, 10, 434, 37, r=6, fill=BTN, outline="")
+        c.create_text(419, 23, text="×", fill=WHITE, font=("TkDefaultFont", 10, "bold"))
+        self._hits.append((404, 10, 434, 37, self._dismiss))
 
         # Bottom progress bar
-        c.create_rectangle(12, 41, self.W - 12, 44, fill=HEAT_COLORS[0], outline="")
+        c.create_rectangle(12, 43, self.W - 12, 46, fill=HEAT_COLORS[0], outline="")
         if frac > 0.002:
-            c.create_rectangle(12, 41, 12 + max(3, (self.W - 24) * frac), 44, fill=accent, outline="")
+            c.create_rectangle(12, 43, 12 + max(3, (self.W - 24) * frac), 46, fill=accent, outline="")
 
     def _dismiss(self):
         if self.app.cfg.get("hud_pinned", False):
             self.app.ledger.save_settings(hud_pinned=False)
-        if self.app.running or self.app.break_running:
+        if self.app.running or self.app.break_running or self.app.has_paused_session():
             self.dismissed_for_run = True
         self.withdraw()
         self.app.render()
@@ -243,7 +295,7 @@ class FloatingHUD(tk.Toplevel):
 
 
 class LockInDesktop:
-    W, FULL_H, MINI_H = 356, 760, 282
+    W, FULL_H, MINI_H = 356, 792, 346
 
     def __init__(self):
         DATA.mkdir(parents=True, exist_ok=True)
@@ -267,12 +319,17 @@ class LockInDesktop:
         self.compact = bool(self.cfg.get("compact", False))
         self.running = False
         self.elapsed = 0.0
+        self.paused_session = None
         self.task_target = None
         self.current_task = None
         self.break_running = False
         self.break_remaining = 0.0
+        self.break_overtime = 0.0
+        self.break_stage = "recall_break"
         self.break_total = float(BREAK_MINUTES * 60)
         self.break_notified = False
+        self.overtime_notified = False
+        self.break_overtime_notified = False
         self.last_tick = time.monotonic()
         self.last_wall = self.ledger.now()
         self.message = ""
@@ -337,6 +394,39 @@ class LockInDesktop:
         self.message = str(text)
         self.message_until = time.monotonic() + ttl if ttl else 0.0
 
+    def is_overtime(self) -> bool:
+        return bool(self.running and self.task_target and self.elapsed >= self.task_target)
+
+    def is_break_overtime(self) -> bool:
+        return bool(self.break_running and self.break_overtime > 0.01)
+
+    def break_elapsed(self) -> float:
+        return max(0.0, self.break_total - self.break_remaining) + self.break_overtime
+
+    def is_alert_active(self) -> bool:
+        return self.is_overtime() or self.is_break_overtime()
+
+    def has_paused_session(self) -> bool:
+        if not self.paused_session:
+            return False
+        if self.paused_session.get("day") != str(self.ledger.now().date()):
+            self.paused_session = None
+            self.ledger.paused_id = None
+            return False
+        return True
+
+    def finalize_paused(self):
+        if self.paused_session:
+            self.paused_session = None
+            self.ledger.paused_id = None
+            self.elapsed = 0.0
+            self.current_task = None
+            self.task_target = None
+
+    def next_step(self):
+        plan = self.coach.plan()
+        return next((t for t in plan.get("tasks", []) if t.get("startable", True)), None)
+
     def get_rivals(self):
         if not self.cfg.get("room_code"):
             return []
@@ -393,9 +483,10 @@ class LockInDesktop:
         live_rivals = [r for r in rivals if is_live(r)]
 
         # ── Header / Countdown (y=6..102) ──
+        alert = self.is_alert_active()
         rounded_rect(c, 6, 6, self.W - 6, 102, r=14, fill=CARD, outline=CARD_EDGE, width=1)
         uname = (self.cfg.get("display_name") or "").strip()
-        c.create_text(20, 20, text="● LOCK IN", anchor="w", fill=AMBER if self.break_running else GREEN,
+        c.create_text(20, 20, text="● LOCK IN", anchor="w", fill=RED if alert else (AMBER if self.break_running else GREEN),
                       font=("TkDefaultFont", 10, "bold"))
         c.create_text(20, 38, text="GATE CS 2028" + (f" · {uname}" if uname else ""), anchor="w",
                       fill=MUTED, font=("TkDefaultFont", 8))
@@ -412,35 +503,62 @@ class LockInDesktop:
         c.create_text(118, 83, text=f"{target.strftime('%d %b %Y')} · 3h target · 4h max", anchor="w",
                       fill=MUTED, font=("TkDefaultFont", 8))
 
-        # ── Timer + Subtopic card (y=108..274) ──
-        rounded_rect(c, 6, 108, self.W - 6, 274, r=14, fill=CARD, outline=CARD_EDGE, width=1)
+        # ── Timer + Unified Daily Flow card (y=108..296) ──
+        plan = self.coach.plan()
+        pending = plan["pending"]
+        task = next((t for t in plan["tasks"] if t.get("startable", True)), None)
+        rounded_rect(c, 6, 108, self.W - 6, 296, r=14, fill=CARD, outline=CARD_EDGE, width=1)
         subject = self.cfg["subject"]
         topic = self.cfg.get("topic", "")
         self._btn(18, 117, self.W - 36, 25, f"{subject}  ▾", self._open_subject_menu)
         self._btn(18, 146, self.W - 36, 23, f"↳  {topic or 'Choose subtopic'}  ▾", self._open_topic_menu)
 
-        if self.break_running:
-            cap_txt, cap_col = "BREAK · NOT COUNTED", AMBER
-            clk_txt, clk_col = fmt_clock(self.break_remaining, countdown=True), AMBER
+        is_ot = self.is_overtime()
+        is_brk_ot = self.is_break_overtime()
+        is_paused = (not self.running and not self.break_running and self.has_paused_session())
+        if is_brk_ot:
+            cap_txt, cap_col = f"● BREAK · {int(self.break_total//60)}M OVER", RED
+            clk_txt, clk_col = fmt_clock(self.break_elapsed(), countdown=False), RED
+        elif self.break_running:
+            cap_txt, cap_col = f"BREAK · {int(self.break_total//60)}M LIMIT", AMBER
+            clk_txt, clk_col = fmt_clock(self.break_elapsed(), countdown=False), AMBER
+        elif is_ot:
+            kl = KINDS.get(self.current_task["kind"], "Focus").upper() if self.current_task else "TIME UP"
+            cap_txt, cap_col = f"● {kl} · {int(self.task_target//60)}M HIT", RED
+            clk_txt, clk_col = fmt_clock(self.elapsed, countdown=False), RED
         elif self.running and self.task_target and self.current_task:
-            cap_txt, cap_col = f"{KINDS.get(self.current_task['kind'], 'FOCUS').upper()} · LEFT", GREEN
-            clk_txt, clk_col = fmt_clock(max(0, self.task_target - self.elapsed), countdown=True), WHITE
+            cap_txt, cap_col = f"{KINDS.get(self.current_task['kind'], 'Focus').upper()} · {int(self.task_target//60)}M GOAL", GREEN
+            clk_txt, clk_col = fmt_clock(self.elapsed, countdown=False), WHITE
         elif self.running:
             cap_txt, cap_col = "RECORDING", GREEN
-            clk_txt, clk_col = fmt_clock(self.elapsed), WHITE
+            clk_txt, clk_col = fmt_clock(self.elapsed, countdown=False), WHITE
+        elif is_paused:
+            ps = self.paused_session
+            kl = KINDS.get(ps.get("activity", "study"), "Focus").upper()
+            cap_txt, cap_col = f"PAUSED · {kl}", AMBER
+            clk_txt, clk_col = fmt_clock(ps["elapsed"], countdown=False), AMBER
         else:
             cap_txt, cap_col = "READY WHEN YOU ARE", MUTED
-            clk_txt, clk_col = fmt_clock(self.elapsed), WHITE
+            clk_txt, clk_col = fmt_clock(self.elapsed, countdown=False), WHITE
 
         c.create_text(20, 179, text=cap_txt, anchor="w", fill=cap_col, font=("TkDefaultFont", 7, "bold"))
         c.create_text(20, 200, text=clk_txt, anchor="w", fill=clk_col, font=("TkFixedFont", 19, "bold"))
         c.create_line(174, 174, 174, 214, fill=CARD_EDGE, width=1)
 
         leaf, parent = split_topic(topic)
-        if self.break_running:
-            c.create_text(183, 179, text="5-MIN BREAK", anchor="w", fill=AMBER, font=("TkDefaultFont", 7, "bold"))
+        if is_brk_ot:
+            c.create_text(183, 179, text="BREAK FINISHED", anchor="w", fill=RED, font=("TkDefaultFont", 7, "bold"))
+            c.create_text(183, 194, text="Ready to resume", anchor="w", fill=WHITE, font=("TkDefaultFont", 9, "bold"))
+            c.create_text(183, 209, text="Click START NEXT", anchor="w", fill=RED, font=("TkDefaultFont", 7))
+        elif self.break_running:
+            nxt_lbl = "Recall" if self.break_stage == "pyq_break" else "Lectures"
+            c.create_text(183, 179, text=f"{int(self.break_total//60)}-MIN BREAK", anchor="w", fill=AMBER, font=("TkDefaultFont", 7, "bold"))
             c.create_text(183, 194, text="Stand up & hydrate", anchor="w", fill=WHITE, font=("TkDefaultFont", 9, "bold"))
-            c.create_text(183, 209, text="Next: Lectures", anchor="w", fill=AMBER, font=("TkDefaultFont", 7))
+            c.create_text(183, 209, text=f"Next: {nxt_lbl}", anchor="w", fill=AMBER, font=("TkDefaultFont", 7))
+        elif is_ot:
+            c.create_text(183, 179, text="TIME LIMIT HIT", anchor="w", fill=RED, font=("TkDefaultFont", 7, "bold"))
+            c.create_text(183, 194, text=(leaf or short_subj(subject))[:20], anchor="w", fill=WHITE, font=("TkDefaultFont", 9, "bold"))
+            c.create_text(183, 209, text="Finish & log when ready", anchor="w", fill=RED, font=("TkDefaultFont", 7))
         else:
             c.create_text(183, 179, text="SUBTOPIC", anchor="w", fill=MUTED, font=("TkDefaultFont", 7, "bold"))
             c.create_text(183, 194, text=(leaf or short_subj(subject))[:20], anchor="w", fill=WHITE, font=("TkDefaultFont", 9, "bold"))
@@ -459,71 +577,166 @@ class LockInDesktop:
         frac = max(0.0, min(1.0, total / denom))
         if frac > 0.002:
             c.create_rectangle(bx1, by, bx1 + max(4, (bx2 - bx1) * frac), by + 4,
-                               fill=GREEN if total >= 3600 else "#459e73", outline="")
+                               fill=RED if alert else (GREEN if total >= 3600 else "#459e73"), outline="")
         mx = bx1 + (bx2 - bx1) * min(1.0, 3600 / denom)
         c.create_line(mx, by - 2, mx, by + 6, fill=WHITE, width=1.4)
 
-        if self.break_running:
-            self._btn(20, 234, 214, 32, "⏭  SKIP BREAK", self.skip_break, primary=True, accent=AMBER)
+        # Unified daily flow strip (y=231..251)
+        if pending:
+            st_txt, st_col, sb_lbl, sb_act, sb_acc = f"LOG PENDING · {KINDS.get(pending['activity'], 'Session')}", AMBER, "PLAN", self.show_plan, None
+        elif is_ot:
+            st_txt, st_col, sb_lbl, sb_act, sb_acc = "● Time limit hit · saving overtime", RED, "PLAN", self.show_plan, None
+        elif is_brk_ot:
+            st_txt, st_col, sb_lbl, sb_act, sb_acc = "● Break done · click START NEXT", RED, "SKIP ⏭", self.skip_break, AMBER
+        elif self.break_running:
+            st_txt, st_col, sb_lbl, sb_act, sb_acc = "Break active · 0m logged", AMBER, "SKIP ⏭", self.skip_break, AMBER
+        elif self.running:
+            kl = KINDS.get(self.current_task["kind"], "Focus") if self.current_task else "Free Focus"
+            st_txt, st_col, sb_lbl, sb_act, sb_acc = f"Active · {kl} ({today_min}/{budget_min}m)", GREEN, "PYQ ↗", self.open_gatetech_pyqs, None
+        elif is_paused:
+            st_txt, st_col, sb_lbl, sb_act, sb_acc = "Paused · Resume same session", AMBER, "PLAN", self.show_plan, None
+        elif task:
+            nk = task.get("kind")
+            if nk == "pyq":
+                bm = plan.get("bookmarks", 0)
+                st_txt = f"NEXT · {task['minutes']}m PYQ" + (f" · {bm} BM" if bm else " (GateTech)")
+                st_col, sb_lbl, sb_act, sb_acc = GREEN, "SKIP ⏭", self.skip_current_step, None
+            elif nk == "break":
+                st_txt, st_col, sb_lbl, sb_act, sb_acc = f"NEXT · {task['minutes']}m Break", AMBER, "SKIP ⏭", self.skip_current_step, AMBER
+            elif nk == "recall":
+                st_txt, st_col, sb_lbl, sb_act, sb_acc = f"NEXT · {task['minutes']}m Recall · {split_topic(task['topic'])[0]}", GREEN, "SKIP ⏭", self.skip_current_step, None
+            else:
+                st_txt, st_col, sb_lbl, sb_act, sb_acc = f"NEXT · Lecture · {split_topic(task['topic'])[0]}", GREEN, "PLAN", self.show_plan, None
         else:
-            self._btn(20, 234, 214, 32, "Ⅱ  PAUSE & SAVE" if self.running else "▶  START FOCUS", self.toggle, primary=True)
-        self._btn(242, 234, 94, 32, "RATE", self.rate_session)
+            st_txt, st_col, sb_lbl, sb_act, sb_acc = "Daily flow done · Free focus ready", MUTED, "PLAN", self.show_plan, None
+        c.create_text(20, 241, text=st_txt[:34], anchor="w", fill=st_col, font=("TkDefaultFont", 7.5, "bold"))
+        self._btn(272, 231, 64, 20, sb_lbl, sb_act, accent=sb_acc)
 
+        if is_brk_ot:
+            self._btn(20, 256, 214, 32, "▶  START NEXT", self.finish_break_and_next, primary=True, accent=RED)
+        elif self.break_running:
+            self._btn(20, 256, 214, 32, "⏭  SKIP BREAK", self.skip_break, primary=True, accent=AMBER)
+        elif is_ot:
+            self._btn(20, 256, 214, 32, "✓  FINISH & LOG", self.toggle, primary=True, accent=RED)
+        elif self.running:
+            self._btn(20, 256, 214, 32, "Ⅱ  PAUSE & LOG", self.toggle, primary=True)
+        elif is_paused:
+            self._btn(20, 256, 214, 32, "▶  RESUME SESSION", self.resume_paused, primary=True, accent=GREEN)
+        elif pending:
+            self._btn(20, 256, 214, 32, "★  LOG LAST SESSION", self.rate_session, primary=True, accent=AMBER)
+        elif task:
+            nk = task.get("kind")
+            if nk == "pyq":
+                pl, pa = f"▶  START PYQ · {task['minutes']}M", GREEN
+            elif nk == "break":
+                pl, pa = f"▶  START {task['minutes']}M BREAK", AMBER
+            elif nk == "recall":
+                pl, pa = f"▶  RECALL · {task['minutes']}M", GREEN
+            else:
+                pl, pa = "▶  START LECTURE", GREEN
+            self._btn(20, 256, 214, 32, pl, self.toggle, primary=True, accent=pa)
+        else:
+            self._btn(20, 256, 214, 32, "▶  START FOCUS", self.toggle, primary=True)
+
+        if is_paused:
+            self._btn(242, 256, 94, 32, "✓ FINISH", self.finish_paused, accent=AMBER)
+        elif self.compact:
+            self._btn(242, 256, 94, 32, "PLAN", self.show_plan)
+        else:
+            self._btn(242, 256, 94, 32, "RATE", self.rate_session)
+
+        me_summary = build_payload(self.ledger, self.coach, self.running, self.break_running,
+                                   self.current_task, self.cfg.get("display_name") or "You")
         if self.compact:
+            # ── Compact Live Rival Strip (y=302..340) ──
+            rounded_rect(c, 6, 302, self.W - 6, 340, r=12, fill=CARD, outline=CARD_EDGE, width=1)
+            if rivals:
+                rv = live_rivals[0] if live_rivals else rivals[0]
+                rname = (rv.get("name") or "Friend").strip().split()[0][:12]
+                my_t = int(me_summary["today_min"])
+                rv_t = int(rv.get("today_min", 0)) if rv.get("day") == str(today) else 0
+                if is_live(rv):
+                    rsub = split_topic(rv.get("topic", ""))[0] or short_subj(rv.get("subject", ""))
+                    c.create_text(20, 314, text=f"● {rname.upper()} LIVE · {rsub}"[:32], anchor="w", fill=GREEN, font=("TkDefaultFont", 8, "bold"))
+                    c.create_text(20, 329, text=f"You {my_t}m · {rname} {rv_t}m today", anchor="w", fill=WHITE, font=("TkDefaultFont", 7.5))
+                    self._btn(282, 311, 54, 20, "VS ↗", self.show_rivals, accent=GREEN)
+                else:
+                    c.create_text(20, 314, text=f"VS {rname.upper()} · seen {format_seen(rv.get('updated_at'))}", anchor="w", fill=MUTED, font=("TkDefaultFont", 8, "bold"))
+                    c.create_text(20, 329, text=f"You {my_t}m · {rname} {rv_t}m today", anchor="w", fill=MUTED, font=("TkDefaultFont", 7.5))
+                    self._btn(282, 311, 54, 20, "VS ↗", self.show_rivals)
+            else:
+                c.create_text(20, 321, text="RIVAL TRACKER · Click to link room", anchor="w", fill=MUTED, font=("TkDefaultFont", 8, "bold"))
+                self._btn(282, 311, 54, 20, "VS ↗", self.show_rivals)
+            self._hits.append((10, 302, self.W - 10, 340, self.show_rivals))
             self.hud.sync_visibility()
             return
 
-        # ── Daily Ritual Coach Card (y=280..388) ──
-        rounded_rect(c, 6, 280, self.W - 6, 388, r=14, fill=CARD, outline=CARD_EDGE, width=1)
-        plan = self.coach.plan()
-        pending = plan["pending"]
-        task = next((t for t in plan["tasks"] if t.get("startable", True)), None)
+        # ── Daily Ritual Coach Card (y=302..412) ──
+        rounded_rect(c, 6, 302, self.W - 6, 412, r=14, fill=CARD, outline=CARD_EDGE, width=1)
         due_count = plan.get("due_count", 0)
+        bm_count = plan.get("bookmarks", 0)
         if pending:
-            r_title, r_name, r_sub = "RATE THE LAST SESSION", pending["topic"], "Basics + solving + question count."
-            p_lbl, p_acc, p_act = "RATE NOW", GREEN, self.rate_session
+            r_title, r_name, r_sub = "LOG THE LAST SESSION", pending["topic"] or KINDS.get(pending["activity"], "PYQ"), "Difficulty & bookmarks (PYQ) or quick rating."
+            p_lbl, p_acc, p_act = "LOG NOW", AMBER, self.rate_session
+        elif is_brk_ot:
+            r_title = "● BREAK OVER · READY FOR NEXT"
+            r_name = f"{fmt_clock(self.break_elapsed())} / {int(self.break_total//60)}m · not counted"
+            r_sub = "Click START NEXT when ready."
+            p_lbl, p_acc, p_act = "▶ START NEXT", RED, self.finish_break_and_next
         elif self.break_running:
             r_title = "BREAK IN PROGRESS · NOT COUNTED"
-            r_name = f"{fmt_clock(self.break_remaining, countdown=True)} left · stand up"
-            r_sub = "HUD counts down. Lectures queue next."
+            r_name = f"{fmt_clock(self.break_elapsed())} / {int(self.break_total//60)}m · stand up"
+            r_sub = "Steady red light turns on when limit hits."
             p_lbl, p_acc, p_act = "⏭ SKIP BREAK", AMBER, self.skip_break
+        elif is_ot:
+            r_title = "● TIME LIMIT HIT · OVERTIME"
+            r_name = f"{fmt_clock(self.elapsed)} / {int(self.task_target//60)}m · finish calmly"
+            r_sub = "Click FINISH & LOG when done."
+            p_lbl, p_acc, p_act = "✓ FINISH & LOG", RED, self.toggle
         elif task:
             k = task.get("kind")
-            if k == "pyq_launch":
-                r_title, r_name, r_sub = "START DAY · PYQS ON GATETECH", "Open gatetech.in PYQs", "Tracked on gatetech.in · timer off here."
-                p_lbl, p_acc = "↗ OPEN PYQS", GREEN
+            if k == "pyq":
+                r_title = f"NEXT · {task['minutes']} MIN · GATETECH PYQS"
+                r_name = f"Timed {task['minutes']}m PYQ session"
+                r_sub = f"{bm_count} bookmarked on GateTech · red light at {task['minutes']}m." if bm_count else f"Opens gatetech.in · red light at {task['minutes']}m."
+                p_lbl, p_acc = f"▶ {task['minutes']}M PYQ", GREEN
             elif k == "break":
-                r_title, r_name, r_sub = "NEXT · 5 MIN · BREAK", "5-min break · timer only", "Stand up & stretch · 0 min logged."
-                p_lbl, p_acc = "▶ 5M BREAK", AMBER
+                r_title, r_name, r_sub = f"NEXT · {task['minutes']} MIN · BREAK", task.get("display") or "Break · timer only", "Stand up & stretch · 0 min logged."
+                p_lbl, p_acc = f"▶ {task['minutes']}M BREAK", AMBER
             elif k == "recall":
                 r_title, r_name, r_sub = f"NEXT · {task['minutes']} MIN · RECALL", task["topic"], f"{short_subj(task['subject'])} · {task['why']}"
-                p_lbl, p_acc = "▶ RECALL", GREEN
+                p_lbl, p_acc = f"▶ {task['minutes']}M RECALL", GREEN
             else:
                 r_title, r_name, r_sub = f"NEXT · {task['minutes']} MIN · LECTURE", task["topic"], f"{short_subj(task['subject'])} · {task['steps']}"
                 p_lbl, p_acc = "▶ LECTURE", GREEN
             p_act = self.coach_next
         else:
-            r_title = "OFF TODAY" if plan["off"] else "DONE FOR TODAY"
-            r_name = "Daily target complete."
-            r_sub = "Adjust available time in PLAN if needed."
+            r_title = "OFF TODAY" if plan["off"] else "DAILY FLOW COMPLETE"
+            r_name = "No remaining required steps today."
+            r_sub = "Restore skipped steps anytime in PLAN."
             p_lbl, p_acc, p_act = "PLAN", GREEN, self.show_plan
 
-        c.create_text(20, 294, text=r_title[:36], anchor="w", fill=p_acc, font=("TkDefaultFont", 8, "bold"))
+        c.create_text(20, 316, text=r_title[:32], anchor="w", fill=p_acc, font=("TkDefaultFont", 8, "bold"))
+        if bm_count:
+            self._btn(224 if due_count else 282, 308, 52, 19, f"{bm_count} BM", self.show_plan, accent=GREEN)
         if due_count:
-            self._btn(282, 286, 54, 19, f"{due_count} DUE", self.show_plan, accent=AMBER)
-        c.create_text(20, 315, text=r_name[:34], anchor="w", fill=WHITE, font=("TkDefaultFont", 10, "bold"))
-        c.create_text(20, 333, text=r_sub[:48], anchor="w", fill=MUTED, font=("TkDefaultFont", 8))
-        self._btn(20, 352, 118, 26, p_lbl, p_act, primary=True, accent=p_acc)
-        self._btn(144, 352, 56, 26, "PLAN", self.show_plan)
-        self._btn(206, 352, 52, 26, "PYQ ↗", self.open_gatetech_pyqs)
-        cov = self.coach.covered(subject, topic)
-        self._btn(264, 352, 72, 26, ("✓ " if cov else "□ ") + "Done", self.toggle_covered)
+            self._btn(282, 308, 54, 19, f"{due_count} DUE", self.show_plan, accent=AMBER)
+        c.create_text(20, 337, text=r_name[:34], anchor="w", fill=WHITE, font=("TkDefaultFont", 10, "bold"))
+        c.create_text(20, 355, text=r_sub[:48], anchor="w", fill=MUTED, font=("TkDefaultFont", 8))
+        self._btn(20, 376, 118, 26, p_lbl, p_act, primary=True, accent=p_acc)
+        if not pending and not self.running and not self.break_running and task and task.get("skippable"):
+            self._btn(144, 376, 56, 26, "SKIP ⏭", self.skip_current_step)
+            self._btn(206, 376, 56, 26, "PLAN", self.show_plan)
+            self._btn(268, 376, 68, 26, "PYQ ↗", self.open_gatetech_pyqs)
+        else:
+            self._btn(144, 376, 56, 26, "PLAN", self.show_plan)
+            self._btn(206, 376, 52, 26, "PYQ ↗", self.open_gatetech_pyqs)
+            cov = self.coach.covered(subject, topic)
+            self._btn(264, 376, 72, 26, ("✓ " if cov else "□ ") + "Cov", self.toggle_covered)
 
-        # ── Always-Visible Rival Card (y=394..486) ──
-        rounded_rect(c, 6, 394, self.W - 6, 486, r=14, fill=CARD, outline=CARD_EDGE, width=1)
+        # ── Always-Visible Rival Card (y=418..510) ──
+        rounded_rect(c, 6, 418, self.W - 6, 510, r=14, fill=CARD, outline=CARD_EDGE, width=1)
         all_days = self.ledger.days()
-        me_summary = build_payload(self.ledger, self.coach, self.running, self.break_running,
-                                   self.current_task, self.cfg.get("display_name") or "You")
         if rivals:
             rv = live_rivals[0] if live_rivals else rivals[0]
             rname = (rv.get("name") or "Friend").strip().split()[0][:12]
@@ -534,82 +747,82 @@ class LockInDesktop:
                 hdr_txt, hdr_col = f"● {rname.upper()} · 5M BREAK", AMBER
             else:
                 hdr_txt, hdr_col = f"VS {rname.upper()} · seen {format_seen(rv.get('updated_at'))}", MUTED
-            c.create_text(20, 408, text=hdr_txt[:34], anchor="w", fill=hdr_col, font=("TkDefaultFont", 8, "bold"))
-            self._btn(282, 400, 54, 19, "DIFF ↗", self.show_rivals, accent=GREEN if is_live(rv) else None)
+            c.create_text(20, 432, text=hdr_txt[:34], anchor="w", fill=hdr_col, font=("TkDefaultFont", 8, "bold"))
+            self._btn(282, 424, 54, 19, "DIFF ↗", self.show_rivals, accent=GREEN if is_live(rv) else None)
 
             my_t = int(me_summary["today_min"])
             my_wk = me_summary["week_min"] / 60.0
             rv_t = int(rv.get("today_min", 0)) if rv.get("day") == str(today) else 0
             rv_wk = float(rv.get("week_min", 0)) / 60.0
-            c.create_text(20, 427, text=f"YOU {my_t}m · {my_wk:.1f}h wk", anchor="w", fill=GREEN, font=("TkDefaultFont", 8, "bold"))
-            c.create_text(182, 427, text=f"{rname.upper()} {rv_t}m · {rv_wk:.1f}h wk", anchor="w", fill=AMBER, font=("TkDefaultFont", 8, "bold"))
+            c.create_text(20, 451, text=f"YOU {my_t}m · {my_wk:.1f}h wk", anchor="w", fill=GREEN, font=("TkDefaultFont", 8, "bold"))
+            c.create_text(182, 451, text=f"{rname.upper()} {rv_t}m · {rv_wk:.1f}h wk", anchor="w", fill=AMBER, font=("TkDefaultFont", 8, "bold"))
 
             for bx, val_m, bcol in [(20, my_t, GREEN), (182, rv_t, AMBER)]:
                 bw = 152
-                c.create_rectangle(bx, 437, bx + bw, 441, fill=HEAT_COLORS[0], outline="")
+                c.create_rectangle(bx, 461, bx + bw, 465, fill=HEAT_COLORS[0], outline="")
                 rf = max(0.0, min(1.0, val_m / 240.0))
                 if rf > 0.005:
-                    c.create_rectangle(bx, 437, bx + max(4, bw * rf), 441, fill=bcol, outline="")
+                    c.create_rectangle(bx, 461, bx + max(4, bw * rf), 465, fill=bcol, outline="")
                 tx = bx + bw * (180.0 / 240.0)
-                c.create_line(tx, 435, tx, 443, fill=WHITE, width=1)
+                c.create_line(tx, 459, tx, 467, fill=WHITE, width=1)
 
             f_ahead, y_ahead, both_cnt = syllabus_diff_summary(me_summary["covered"], rv.get("covered") or [])
             my_rcov = len([k for k in me_summary["covered"] if " / " not in k.split("\n", 1)[-1]])
             rv_rcov = len([k for k in (rv.get("covered") or []) if " / " not in k.split("\n", 1)[-1]])
-            c.create_text(20, 455, text=f"SYLLABUS  You {my_rcov} · {rname} {rv_rcov}  ·  14d green: {me_summary['earned_14d']} vs {rv.get('earned_14d', 0)}",
+            c.create_text(20, 479, text=f"SYLLABUS  You {my_rcov} · {rname} {rv_rcov}  ·  14d green: {me_summary['earned_14d']} vs {rv.get('earned_14d', 0)}",
                           anchor="w", fill=WHITE, font=("TkDefaultFont", 7.5))
             if f_ahead:
                 shown = ", ".join(f_ahead[:3]) + (f" +{len(f_ahead)-3}" if len(f_ahead) > 3 else "")
-                c.create_text(20, 472, text=f"{rname} ahead: {shown}"[:46], anchor="w", fill=AMBER, font=("TkDefaultFont", 8, "bold"))
+                c.create_text(20, 496, text=f"{rname} ahead: {shown}"[:46], anchor="w", fill=AMBER, font=("TkDefaultFont", 8, "bold"))
             elif y_ahead:
                 shown = ", ".join(y_ahead[:3]) + (f" +{len(y_ahead)-3}" if len(y_ahead) > 3 else "")
-                c.create_text(20, 472, text=f"You lead: {shown}"[:46], anchor="w", fill=GREEN, font=("TkDefaultFont", 8, "bold"))
+                c.create_text(20, 496, text=f"You lead: {shown}"[:46], anchor="w", fill=GREEN, font=("TkDefaultFont", 8, "bold"))
             else:
-                c.create_text(20, 472, text=f"Syllabus tied ({both_cnt} shared) · click for full diff", anchor="w", fill=MUTED, font=("TkDefaultFont", 7.5))
+                c.create_text(20, 496, text=f"Syllabus tied ({both_cnt} shared) · click for full diff", anchor="w", fill=MUTED, font=("TkDefaultFont", 7.5))
         else:
             rc = (self.cfg.get("room_code") or "").strip()
-            c.create_text(20, 410, text=f"RIVAL ROOM · {rc}" if rc else "RIVAL TRACKER · NOT LINKED",
+            c.create_text(20, 434, text=f"RIVAL ROOM · {rc}" if rc else "RIVAL TRACKER · NOT LINKED",
                           anchor="w", fill=GREEN if rc else MUTED, font=("TkDefaultFont", 8, "bold"))
-            self._btn(278, 401, 58, 20, "OPEN ↗", self.show_rivals, accent=GREEN if rc else None)
-            c.create_text(20, 434, text="Waiting for friend to sync…" if rc else "Enter a Room Code to race head-to-head",
+            self._btn(278, 425, 58, 20, "OPEN ↗", self.show_rivals, accent=GREEN if rc else None)
+            c.create_text(20, 458, text="Waiting for friend to sync…" if rc else "Enter a Room Code to race head-to-head",
                           anchor="w", fill=WHITE, font=("TkDefaultFont", 9, "bold"))
-            c.create_text(20, 456, text="Hours, weekly race & syllabus diff show here automatically.",
+            c.create_text(20, 480, text="Hours, weekly race & syllabus diff show here automatically.",
                           anchor="w", fill=MUTED, font=("TkDefaultFont", 7.5))
-        self._hits.append((10, 394, self.W - 10, 486, self.show_rivals))
+        self._hits.append((10, 418, self.W - 10, 510, self.show_rivals))
 
-        # ── Heatmap Card (y=492..620) ──
-        rounded_rect(c, 6, 492, self.W - 6, 620, r=14, fill=CARD, outline=CARD_EDGE, width=1)
+        # ── Heatmap Card (y=516..644) ──
+        rounded_rect(c, 6, 516, self.W - 6, 644, r=14, fill=CARD, outline=CARD_EDGE, width=1)
         active_days = sum(1 for d, s in all_days.items() if shade(s) > 0 and str(today - timedelta(days=181)) <= d <= str(today))
-        c.create_text(20, 506, text="SHOW UP. LEAVE A MARK.", anchor="w", fill=MUTED, font=("TkDefaultFont", 8, "bold"))
-        c.create_text(self.W - 20, 506, text=f"{active_days} earned days", anchor="e", fill=GREEN, font=("TkDefaultFont", 8, "bold"))
+        c.create_text(20, 530, text="SHOW UP. LEAVE A MARK.", anchor="w", fill=MUTED, font=("TkDefaultFont", 8, "bold"))
+        c.create_text(self.W - 20, 530, text=f"{active_days} earned days", anchor="e", fill=GREEN, font=("TkDefaultFont", 8, "bold"))
         start = today - timedelta(days=today.weekday() + 25 * 7)
         prev_m = None
         for col in range(26):
             dt = start + timedelta(days=col * 7)
             if dt.month != prev_m:
-                c.create_text(44 + col * 11, 521, text=dt.strftime("%b"), anchor="w", fill=MUTED, font=("TkDefaultFont", 7))
+                c.create_text(44 + col * 11, 545, text=dt.strftime("%b"), anchor="w", fill=MUTED, font=("TkDefaultFont", 7))
                 prev_m = dt.month
             for row in range(7):
                 day = dt + timedelta(days=row)
-                x, y = 44 + col * 11, 532 + row * 8.8
+                x, y = 44 + col * 11, 556 + row * 8.8
                 sec = all_days.get(str(day), 0)
                 col_hex = HEAT_COLORS[shade(sec)] if day <= today else "#182420"
                 c.create_rectangle(x, y, x + 8, y + 6.8, fill=col_hex, outline=GREEN if day == today else "", width=1 if day == today else 0)
         for row, lbl in [(0, "M"), (2, "W"), (4, "F")]:
-            c.create_text(22, 535 + row * 8.8, text=lbl, anchor="w", fill=MUTED, font=("TkDefaultFont", 7))
-        c.create_text(226, 605, text="<1h", anchor="w", fill=MUTED, font=("TkDefaultFont", 7))
+            c.create_text(22, 559 + row * 8.8, text=lbl, anchor="w", fill=MUTED, font=("TkDefaultFont", 7))
+        c.create_text(226, 629, text="<1h", anchor="w", fill=MUTED, font=("TkDefaultFont", 7))
         for i, cl in enumerate(HEAT_COLORS):
-            c.create_rectangle(250 + i * 12, 601, 259 + i * 12, 608, fill=cl, outline="")
-        c.create_text(314, 605, text="4h", anchor="w", fill=MUTED, font=("TkDefaultFont", 7))
-        self._hits.append((20, 518, self.W - 20, 598, self.show_syllabus))
+            c.create_rectangle(250 + i * 12, 625, 259 + i * 12, 632, fill=cl, outline="")
+        c.create_text(314, 629, text="4h", anchor="w", fill=MUTED, font=("TkDefaultFont", 7))
+        self._hits.append((20, 542, self.W - 20, 622, self.show_syllabus))
 
-        # ── 14-day Graph Card (y=626..722) ──
-        rounded_rect(c, 6, 626, self.W - 6, 722, r=14, fill=CARD, outline=CARD_EDGE, width=1)
-        c.create_text(20, 640, text="TIME / LAST 14 DAYS", anchor="w", fill=MUTED, font=("TkDefaultFont", 8, "bold"))
+        # ── 14-day Graph Card (y=650..746) ──
+        rounded_rect(c, 6, 650, self.W - 6, 746, r=14, fill=CARD, outline=CARD_EDGE, width=1)
+        c.create_text(20, 664, text="TIME / LAST 14 DAYS", anchor="w", fill=MUTED, font=("TkDefaultFont", 8, "bold"))
         g_lbl = "ALL" if self.chart_subject is None else ("TOPIC" if self.chart_topic is not None else "SUBJ")
-        self._btn(278, 631, 58, 20, g_lbl, self.toggle_chart)
+        self._btn(278, 655, 58, 20, g_lbl, self.toggle_chart)
         series = self.ledger.days(self.chart_subject, self.chart_topic)
-        left, top, bottom, right = 46, 658, 700, self.W - 22
+        left, top, bottom, right = 46, 682, 724, self.W - 22
         for hrs in (0, 2, 4):
             y = bottom - (bottom - top) * hrs / 4
             c.create_line(left, y, right, y, fill=CARD_EDGE, width=1)
@@ -623,11 +836,15 @@ class LockInDesktop:
             c.create_line(pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1], fill=GREEN, width=2)
         for x, y in pts:
             c.create_oval(x - 2, y - 2, x + 2, y + 2, fill=GREEN, outline="")
-        c.create_text(left, 711, text=(today - timedelta(days=13)).strftime("%d %b"), anchor="w", fill=MUTED, font=("TkDefaultFont", 7))
-        c.create_text(right, 711, text=today.strftime("%d %b"), anchor="e", fill=MUTED, font=("TkDefaultFont", 7))
+        c.create_text(left, 735, text=(today - timedelta(days=13)).strftime("%d %b"), anchor="w", fill=MUTED, font=("TkDefaultFont", 7))
+        c.create_text(right, 735, text=today.strftime("%d %b"), anchor="e", fill=MUTED, font=("TkDefaultFont", 7))
 
         # ── Footer ──
-        if time.monotonic() < self.message_until and self.message:
+        if is_ot:
+            f_txt, f_col = f"● TIME LIMIT HIT ({fmt_clock(self.elapsed)} / {int(self.task_target//60)}m)", RED
+        elif is_brk_ot:
+            f_txt, f_col = f"● BREAK OVER ({fmt_clock(self.break_elapsed())} / {int(self.break_total//60)}m)", RED
+        elif time.monotonic() < self.message_until and self.message:
             f_txt, f_col = self.message, AMBER if self.break_running else GREEN
         elif total >= CAP:
             f_txt, f_col = "Four hours done. Close the books. Go live.", GREEN
@@ -635,8 +852,8 @@ class LockInDesktop:
             f_txt, f_col = f"TODAY {today_min}/{budget_min} MIN · {max(1, math.ceil((3600 - total)/60))}M TO GREEN", GREEN
         else:
             f_txt, f_col = f"TODAY {today_min}/{budget_min} MIN · 4H CEILING", GREEN
-        c.create_text(18, 735, text=f_txt[:46], anchor="w", fill=f_col, font=("TkDefaultFont", 8, "bold"))
-        c.create_text(18, 750, text="PYQS ON GATETECH · RECALL → 5M BREAK → LECTURES", anchor="w", fill=MUTED, font=("TkDefaultFont", 7))
+        c.create_text(18, 761, text=f_txt[:46], anchor="w", fill=f_col, font=("TkDefaultFont", 8, "bold"))
+        c.create_text(18, 777, text=f"{self.coach.pyq_minutes()}M PYQ → {self.coach.break_minutes()}M BREAK → {self.coach.recall_minutes()}M RECALL → LECTURES", anchor="w", fill=MUTED, font=("TkDefaultFont", 6.8))
         self.hud.sync_visibility()
 
     # ── Events & Timer loop ──
@@ -662,7 +879,9 @@ class LockInDesktop:
 
     def _context_menu(self, event):
         m = tk.Menu(self.root, tearoff=0, bg=CARD, fg=WHITE, activebackground=BTN_HOVER, activeforeground=GREEN)
-        m.add_command(label="Skip break" if self.break_running else ("Pause & save" if self.running else "Start focus"), command=self.toggle)
+        m.add_command(label="Start next (break over)" if self.is_break_overtime() else ("Skip break" if self.break_running else ("Finish & log" if self.is_overtime() else ("Pause & log" if self.running else "Start next step"))), command=self.toggle)
+        m.add_command(label="Skip current step today", command=self.skip_current_step)
+        m.add_command(label="Free focus (ignore daily flow)", command=self.start_free_focus)
         m.add_command(label="Open GateTech PYQs ↗", command=self.open_gatetech_pyqs)
         m.add_command(label="Rivals & Syllabus Diff (VS)", command=self.show_rivals)
         m.add_command(label="Toggle Heads-Up Timer (HUD)", command=self.toggle_hud)
@@ -684,37 +903,37 @@ class LockInDesktop:
             if delta > 8:
                 self.break_running = False
                 self.break_remaining = 0.0
+                self.break_overtime = 0.0
+                self.break_overtime_notified = False
                 self.set_message("Break ended after sleep.")
             else:
-                self.break_remaining = max(0.0, self.break_remaining - delta)
-                if self.break_remaining <= 0.01:
-                    self.break_running = False
-                    self.break_remaining = 0.0
-                    self.coach.mark_break_done()
-                    self.set_message("5-min break done! Ready for lectures.", ttl=15.0)
-                    try:
-                        self.root.bell()
-                    except tk.TclError:
-                        pass
+                if self.break_remaining > 0.01:
+                    self.break_remaining = max(0.0, self.break_remaining - delta)
+                    if self.break_remaining <= 0.01:
+                        self.break_remaining = 0.0
+                        self.break_overtime = max(0.05, self.break_overtime)
+                        if not self.break_overtime_notified:
+                            self.break_overtime_notified = True
+                            self.hud.dismissed_for_run = False
+                            self.set_message("Break over · click START NEXT when ready.", ttl=0)
+                else:
+                    self.break_overtime += delta
             dirty = True
         elif self.running:
             if delta > 8:
-                self.pause("Paused after sleep/interruption.", flush=False)
+                self.hud_pause("Paused after sleep/interruption.")
             else:
                 credited = self.ledger.credit(self.last_wall, delta)
                 self.elapsed += credited
                 if credited + 0.001 < delta or self.ledger.total(wall.date()) >= CAP:
                     self.pause("Four hours done. Close the books. Go live.", flush=False)
-                elif self.task_target and self.elapsed >= self.task_target:
-                    self.pause("Timebox saved. Rate now.")
-                    self.render()
-                    self.rate_session(force=True)
-                    self.last_tick, self.last_wall = time.monotonic(), self.ledger.now()
-                    self.root.after(1000, self._tick)
-                    return
-                elif self.elapsed >= 50 * 60 and not self.break_notified:
+                elif self.task_target and self.elapsed >= self.task_target and not self.overtime_notified:
+                    self.overtime_notified = True
+                    self.hud.dismissed_for_run = False
+                    self.set_message("Time limit reached · finish & log when ready.", ttl=0)
+                elif not self.task_target and self.elapsed >= 50 * 60 and not self.break_notified:
                     self.break_notified = True
-                    self.set_message("50 min in — stand up & drink water.", ttl=15.0)
+                    self.set_message("50 min in — stand up & drink water when ready.", ttl=15.0)
             dirty = True
         self.last_tick, self.last_wall = mono, wall
         if dirty or wall.second == 0:
@@ -731,34 +950,139 @@ class LockInDesktop:
             self.last_tick, self.last_wall = mono, self.ledger.now()
 
     # ── Actions ──
-    def toggle(self):
+    def hud_pause(self, message="Paused · click ▶ to resume same session."):
+        if not self.running:
+            return
+        self.flush()
+        sid = self.ledger.active
+        activity = (self.current_task.get("kind") if self.current_task else "study") or "study"
+        saved_elapsed = self.elapsed
+        self.running = False
+        self.ledger.pause()
+        if sid is not None and saved_elapsed > 0:
+            self.paused_session = {
+                "id": sid, "day": str(self.ledger.now().date()), "elapsed": saved_elapsed,
+                "subject": self.cfg.get("subject", ""), "topic": self.cfg.get("topic", ""),
+                "activity": activity, "task": self.current_task, "target": self.task_target,
+                "overtime_notified": self.overtime_notified, "break_notified": self.break_notified,
+            }
+            self.ledger.paused_id = sid
+        self.hud.dismissed_for_run = False
+        if message:
+            self.set_message(message)
+        self.trigger_sync(force=True)
+        self.render()
+
+    def resume_paused(self):
+        if self.running or not self.has_paused_session():
+            return False
+        ps = self.paused_session
+        if not self.ledger.resume(ps["id"]):
+            self.finalize_paused()
+            self.set_message("4h daily cap reached. Rest up!", ttl=10.0)
+            self.render()
+            return False
+        self.paused_session = None
+        self.running = True
+        self.elapsed = ps["elapsed"]
+        self.current_task = ps["task"]
+        self.task_target = ps["target"]
+        self.overtime_notified = ps.get("overtime_notified", False)
+        self.break_notified = ps.get("break_notified", False)
+        self.last_tick, self.last_wall = time.monotonic(), self.ledger.now()
+        self.hud.dismissed_for_run = False
+        self.set_message("Resumed same session.", ttl=5.0)
+        self.trigger_sync(force=True)
+        self.render()
+        return True
+
+    def finish_paused(self, open_rate=True):
+        if not self.has_paused_session():
+            return
+        self.paused_session = None
+        self.ledger.paused_id = None
+        self.elapsed = 0.0
+        self.current_task = None
+        self.task_target = None
+        self.overtime_notified = False
+        self.render()
+        if open_rate:
+            self.rate_session(force=True)
+
+    def hud_toggle(self):
+        if self.is_break_overtime():
+            self.finish_break_and_next()
+            return
         if self.break_running:
             self.skip_break()
             return
-        if self.running:
-            self.pause("Session saved. Rate it now.")
+        if self.is_overtime():
+            self.pause("Session saved. Quick check-in.")
             self.render()
             self.rate_session(force=True)
-        elif self.ledger.begin(self.cfg["subject"], topic=self.cfg.get("topic", "")):
+            return
+        if self.running:
+            self.hud_pause()
+            return
+        if self.has_paused_session():
+            self.resume_paused()
+            return
+        self.toggle()
+
+    def start_free_focus(self):
+        if self.break_running:
+            self.skip_break()
+        if self.running:
+            return
+        self.finalize_paused()
+        if self.ledger.begin(self.cfg["subject"], topic=self.cfg.get("topic", ""), activity="study"):
             self.task_target = None
             self.current_task = None
             self.running = True
             self.elapsed = 0.0
             self.break_notified = False
+            self.overtime_notified = False
             self.last_tick, self.last_wall = time.monotonic(), self.ledger.now()
             self.hud.dismissed_for_run = False
-            self.set_message("Locked in. Earn the next green square.")
+            self.set_message("Free focus started.")
             self.trigger_sync(force=True)
             self.render()
         else:
             self.set_message("Four-hour daily cap reached. Rest up!", ttl=10.0)
             self.render()
 
+    def toggle(self):
+        if self.is_break_overtime():
+            self.finish_break_and_next()
+            return
+        if self.break_running:
+            self.skip_break()
+            return
+        if self.running:
+            self.pause("Session saved. Quick check-in.")
+            self.render()
+            self.rate_session(force=True)
+            return
+        if self.has_paused_session():
+            self.resume_paused()
+            return
+        if self.coach.pending():
+            self.rate_session()
+            return
+        task = self.next_step()
+        if task:
+            self.start_coach_task(task)
+            return
+        self.start_free_focus()
+
     def pause(self, message=None, flush=True):
         if flush:
             self.flush()
         was = self.running
         self.running = False
+        self.overtime_notified = False
+        self.paused_session = None
+        self.ledger.paused_id = None
         self.ledger.pause()
         if self.elapsed < 30:
             self.elapsed = 0.0
@@ -767,31 +1091,66 @@ class LockInDesktop:
         if was:
             self.trigger_sync(force=True)
 
-    def start_break(self, minutes=BREAK_MINUTES):
+    def start_break(self, minutes=None, stage="recall_break"):
         if self.running:
             self.pause("Saved before break.")
+        self.finalize_paused()
+        if minutes is None:
+            minutes = self.coach.break_minutes()
+        self.break_stage = stage or "recall_break"
         self.break_total = float(max(1, int(minutes)) * 60)
         self.break_remaining = self.break_total
+        self.break_overtime = 0.0
+        self.break_overtime_notified = False
         self.break_running = True
         self.last_tick, self.last_wall = time.monotonic(), self.ledger.now()
         self.hud.dismissed_for_run = False
-        self.set_message("5-min break started · 0 min added to ledger.")
+        self.set_message(f"{int(minutes)}-min break started · 0 min added to ledger.")
         self.trigger_sync(force=True)
         self.render()
 
     def skip_break(self):
         self.break_running = False
         self.break_remaining = 0.0
-        self.coach.mark_break_done()
-        self.set_message("Break done · Next up: Lectures.")
+        self.break_overtime = 0.0
+        self.break_overtime_notified = False
+        self.coach.mark_break_done(stage=self.break_stage)
+        nxt = "Recall" if self.break_stage == "pyq_break" else "Lectures"
+        self.set_message(f"Break done · Next up: {nxt}.")
         self.trigger_sync(force=True)
+        self.render()
+
+    def finish_break_and_next(self):
+        self.skip_break()
+        self.coach_next()
+
+    def skip_current_step(self):
+        if self.break_running:
+            self.skip_break()
+            return
+        task = self.next_step()
+        if not task:
+            return
+        k = task.get("kind")
+        if k == "pyq":
+            self.coach.mark_pyq_done(skipped=True)
+            self.set_message("Skipped PYQs for today · Restore anytime in PLAN.")
+        elif k == "break":
+            self.coach.mark_break_done(stage=task.get("break_stage", "recall_break"))
+            self.set_message("Skipped break.")
+        elif k == "recall":
+            self.coach.mark_recall_done(skipped=True)
+            self.set_message("Skipped Recall for today · Restore anytime in PLAN.")
+        elif k == "learn":
+            self.coach.skip_learn_topic(task["subject"], task["topic"])
+            self.set_message("Skipped topic for today.")
         self.render()
 
     def open_gatetech_pyqs(self):
         url = self.cfg.get("pyq_url") or "https://www.gatetech.in/gate/pyq"
         webbrowser.open(url)
         self.coach.mark_pyq_launched()
-        self.set_message("Opened gatetech.in PYQs · Next here: 15m recall.")
+        self.set_message("Opened gatetech.in PYQs.")
         self.render()
 
     def toggle_hud(self):
@@ -846,14 +1205,39 @@ class LockInDesktop:
             self.open_gatetech_pyqs()
             return
         if k == "break":
-            self.start_break(task.get("minutes", BREAK_MINUTES))
+            self.start_break(task.get("minutes", self.coach.break_minutes()), stage=task.get("break_stage", "recall_break"))
             return
         if self.break_running:
             self.break_running = False
             self.break_remaining = 0.0
-            self.coach.mark_break_done()
+            self.break_overtime = 0.0
+            self.break_overtime_notified = False
+            self.coach.mark_break_done(stage=self.break_stage)
         if self.running:
             self.pause()
+        self.finalize_paused()
+        if k == "pyq":
+            if not self.coach.pyq_launched():
+                webbrowser.open(self.cfg.get("pyq_url") or "https://www.gatetech.in/gate/pyq")
+                self.coach.mark_pyq_launched()
+            subject = self.cfg["subject"]
+            topic = self.cfg.get("topic", "")
+            if not self.ledger.begin(subject, topic=topic, activity="pyq"):
+                self.set_message("4h daily cap reached. Rest up!")
+                self.render()
+                return
+            self.running = True
+            self.elapsed = 0.0
+            self.break_notified = False
+            self.overtime_notified = False
+            self.task_target = task["minutes"] * 60
+            self.current_task = task
+            self.last_tick, self.last_wall = time.monotonic(), self.ledger.now()
+            self.hud.dismissed_for_run = False
+            self.set_message(f"{task['minutes']}m PYQ started · calm red light at {task['minutes']}m.")
+            self.trigger_sync(force=True)
+            self.render()
+            return
         subject, topic = task["subject"], task["topic"]
         self._select_subject_topic(subject, topic)
         if not self.ledger.begin(subject, topic=topic, activity=k):
@@ -863,6 +1247,7 @@ class LockInDesktop:
         self.running = True
         self.elapsed = 0.0
         self.break_notified = False
+        self.overtime_notified = False
         self.task_target = task["minutes"] * 60
         self.current_task = task
         self.last_tick, self.last_wall = time.monotonic(), self.ledger.now()
@@ -874,6 +1259,7 @@ class LockInDesktop:
     def _select_subject_topic(self, subject, topic):
         if self.running:
             self.pause("Topic changed.")
+        self.finalize_paused()
         self.elapsed = 0.0
         topics = dict(self.cfg.get("topics", {}))
         if topic and topic not in topics.get(subject, []):
@@ -996,7 +1382,9 @@ class LockInDesktop:
         pending = self.coach.pending()
         subject = pending["subject"] if pending else self.cfg["subject"]
         topic = pending["topic"] if pending else self.cfg.get("topic", "")
-        if not topic:
+        activity = pending["activity"] if pending else "study"
+        is_pyq = (activity == "pyq")
+        if not is_pyq and not topic:
             self.set_message("Choose a topic before rating.")
             self.render()
             return
@@ -1004,8 +1392,11 @@ class LockInDesktop:
             self.set_message("Session under 30s — nothing to rate.")
             self.render()
             return
-        activity = pending["activity"] if pending else "study"
-        offer_break = (activity == "recall" and not self.coach.break_done())
+        if is_pyq:
+            self._rate_pyq_modal(pending, subject, topic, force=force)
+            return
+        brk_m = self.coach.break_minutes()
+        offer_break = (activity == "recall" and not self.coach.break_done(stage="recall_break"))
 
         dlg = self._modal("Rate this session" + (" · required" if force else ""), 540, 445)
         dlg.grab_set()
@@ -1117,8 +1508,12 @@ class LockInDesktop:
             self.set_message("Rating saved.")
             self.trigger_sync(force=True)
             dlg.destroy()
-            if start_brk:
-                self.start_break()
+            if start_brk == "break":
+                self.start_break(brk_m, stage="recall_break")
+            elif start_brk == "next":
+                self.coach.mark_break_done(stage="recall_break")
+                self.render()
+                self.coach_next()
             else:
                 self.render()
 
@@ -1127,16 +1522,136 @@ class LockInDesktop:
         if not force:
             tk.Button(brow, text="Later", bg=BTN, fg=WHITE, relief="flat", padx=12, pady=6, command=dlg.destroy).pack(side="left")
         if offer_break:
-            tk.Button(brow, text="Save & Start 5m Break", bg=AMBER, fg=GREEN_DARK, font=("TkDefaultFont", 9, "bold"),
-                      relief="flat", padx=12, pady=6, command=lambda: save(True)).pack(side="right", padx=(8, 0))
-        tk.Button(brow, text="Save Rating", bg=GREEN, fg=GREEN_DARK, font=("TkDefaultFont", 9, "bold"),
-                  relief="flat", padx=14, pady=6, command=lambda: save(False)).pack(side="right")
+            tk.Button(brow, text="Save & Lectures ⏭", bg=BTN_HOVER, fg=GREEN, font=("TkDefaultFont", 9, "bold"),
+                      relief="flat", padx=10, pady=6, command=lambda: save("next")).pack(side="right", padx=(6, 0))
+            tk.Button(brow, text=f"Save & {brk_m}m Break", bg=AMBER, fg=GREEN_DARK, font=("TkDefaultFont", 9, "bold"),
+                      relief="flat", padx=10, pady=6, command=lambda: save("break")).pack(side="right", padx=(6, 0))
+        tk.Button(brow, text="Save & Pause", bg=GREEN, fg=GREEN_DARK, font=("TkDefaultFont", 9, "bold"),
+                  relief="flat", padx=12, pady=6, command=lambda: save(False)).pack(side="right")
+
+    def _rate_pyq_modal(self, pending, subject, topic, force=False):
+        brk_m = self.coach.break_minutes()
+        dlg = self._modal("PYQ Check-in" + (" · required" if force else ""), 550, 445)
+        dlg.grab_set()
+        if force:
+            dlg.protocol("WM_DELETE_WINDOW", lambda: None)
+        mins = (pending["seconds"] / 60) if pending else 0
+        where = f"{subject} → {topic}" if topic else (subject or "GateTech PYQs")
+        tk.Label(dlg, text=f"GateTech PYQs · {mins:.1f} min · {where}", bg=CARD, fg=GREEN,
+                 font=("TkDefaultFont", 10, "bold")).pack(anchor="w", padx=16, pady=(14, 8))
+
+        diff_var = tk.StringVar(value="")
+        sol_var = tk.IntVar(value=-99)
+
+        def radio_row(title, var, opts):
+            tk.Label(dlg, text=title, bg=CARD, fg=WHITE).pack(anchor="w", padx=16, pady=(6, 2))
+            row = tk.Frame(dlg, bg=CARD)
+            row.pack(anchor="w", padx=16)
+            for val, txt in opts:
+                tk.Radiobutton(row, text=txt, variable=var, value=val, bg=CARD, fg=WHITE,
+                               selectcolor=BTN_HOVER, activebackground=CARD, activeforeground=GREEN).pack(side="left", padx=(0, 8))
+
+        radio_row("How difficult were the PYQs?", diff_var,
+                  [("easy", "Easy"), ("medium", "Medium"), ("hard", "Hard"), ("mixed", "Mixed")])
+        radio_row("How did you handle them?", sol_var,
+                  [(0, "Stuck"), (1, "With hints"), (2, "Alone"), (3, "Easy")])
+
+        q_box = tk.Frame(dlg, bg=BG, highlightbackground=CARD_EDGE, highlightthickness=1)
+        q_box.pack(fill="x", padx=16, pady=(8, 4))
+        tk.Label(q_box, text="Questions solved (optional):", bg=BG, fg=GREEN, font=("TkDefaultFont", 8, "bold")).pack(anchor="w", padx=8, pady=(5, 3))
+        q_row = tk.Frame(q_box, bg=BG)
+        q_row.pack(fill="x", padx=8, pady=(0, 7))
+        tk.Label(q_row, text="Attempted:", bg=BG, fg=WHITE).pack(side="left")
+        e_att = tk.Entry(q_row, bg=CARD, fg=WHITE, insertbackground=GREEN, width=8)
+        e_att.pack(side="left", padx=(4, 12))
+        tk.Label(q_row, text="Solved unaided:", bg=BG, fg=WHITE).pack(side="left")
+        e_cor = tk.Entry(q_row, bg=CARD, fg=WHITE, insertbackground=GREEN, width=8)
+        e_cor.pack(side="left", padx=(4, 10))
+
+        bm_box = tk.Frame(dlg, bg=BG, highlightbackground=CARD_EDGE, highlightthickness=1)
+        bm_box.pack(fill="x", padx=16, pady=(6, 4))
+        tk.Label(bm_box, text="Bookmarked PYQs on GateTech (count to revisit):", bg=BG, fg=GREEN, font=("TkDefaultFont", 8, "bold")).pack(anchor="w", padx=8, pady=(5, 3))
+        bm_row = tk.Frame(bm_box, bg=BG)
+        bm_row.pack(fill="x", padx=8, pady=(0, 7))
+        bm_var = tk.IntVar(value=0)
+        tk.Spinbox(bm_row, from_=0, to=50, textvariable=bm_var, bg=CARD, fg=WHITE, width=5).pack(side="left", padx=(0, 8))
+        for p in (0, 1, 2, 3, 5):
+            tk.Button(bm_row, text=str(p), bg=BTN, fg=WHITE, relief="flat", padx=7,
+                      command=lambda v=p: bm_var.set(v)).pack(side="left", padx=2)
+
+        obs_row = tk.Frame(dlg, bg=CARD)
+        obs_row.pack(fill="x", padx=16, pady=(6, 4))
+        tk.Label(obs_row, text="Main blocker:", bg=CARD, fg=WHITE).pack(side="left")
+        obs_var = tk.StringVar(value="None")
+        obs_rev = {v: k for k, v in REASONS.items()}
+        ttk.Combobox(obs_row, textvariable=obs_var, values=list(REASONS.values()), state="readonly", width=24).pack(side="left", padx=8)
+
+        err_lbl = tk.Label(dlg, text="", bg=CARD, fg=AMBER)
+        err_lbl.pack(anchor="w", padx=16)
+
+        def save(action="pause"):
+            dv, sv = diff_var.get(), sol_var.get()
+            if not dv or sv == -99:
+                err_lbl.config(text="Pick both PYQ difficulty and solving feel.")
+                return
+            raw_at, raw_co = e_att.get().strip(), e_cor.get().strip()
+            at, co = None, None
+            if raw_at or raw_co:
+                try:
+                    av, cv = int(raw_at), int(raw_co)
+                    if av < 0 or cv < 0 or cv > av:
+                        raise ValueError()
+                    if av > 0:
+                        at, co = av, cv
+                except ValueError:
+                    err_lbl.config(text="Enter valid whole numbers (Solved <= Attempted).")
+                    return
+            bm_c = max(0, int(bm_var.get() or 0))
+            why = obs_rev.get(obs_var.get(), "none")
+            try:
+                self.coach.rate(subject, topic, -1, sv, why, None, at, co,
+                                pending["sessions"] if pending else [], activity="pyq",
+                                difficulty=dv, bookmarked=bm_c)
+            except ValueError as exc:
+                err_lbl.config(text=str(exc))
+                return
+            self.set_message(f"PYQ logged ({DIFFICULTY_LABELS.get(dv, dv)}" + (f" · +{bm_c} BM" if bm_c else "") + ").")
+            self.trigger_sync(force=True)
+            dlg.destroy()
+            if action == "break":
+                self.start_break(brk_m, stage="pyq_break")
+            elif action == "next":
+                self.coach.mark_break_done(stage="pyq_break")
+                self.render()
+                self.coach_next()
+            else:
+                self.render()
+
+        brow = tk.Frame(dlg, bg=CARD)
+        brow.pack(fill="x", padx=16, pady=12)
+        if not force:
+            tk.Button(brow, text="Later", bg=BTN, fg=WHITE, relief="flat", padx=10, pady=6, command=dlg.destroy).pack(side="left")
+        tk.Button(brow, text="Save & Next ⏭", bg=BTN_HOVER, fg=GREEN, font=("TkDefaultFont", 9, "bold"),
+                  relief="flat", padx=10, pady=6, command=lambda: save("next")).pack(side="right", padx=(6, 0))
+        tk.Button(brow, text=f"Save & {brk_m}m Break", bg=AMBER, fg=GREEN_DARK, font=("TkDefaultFont", 9, "bold"),
+                  relief="flat", padx=10, pady=6, command=lambda: save("break")).pack(side="right", padx=(6, 0))
+        tk.Button(brow, text="Save & Pause", bg=GREEN, fg=GREEN_DARK, font=("TkDefaultFont", 9, "bold"),
+                  relief="flat", padx=12, pady=6, command=lambda: save("pause")).pack(side="right")
 
     def show_plan(self):
-        dlg = self._modal("Today's Ritual · PYQs → Recall → 5m Break → Lectures", 560, 520)
         plan = self.coach.plan()
-        tk.Label(dlg, text=f"{plan['remaining']} min left today · {plan['studied']:.0f} min tracked · {plan['due_count']} overdue",
-                 bg=CARD, fg=GREEN, font=("TkDefaultFont", 10, "bold")).pack(anchor="w", padx=16, pady=(14, 8))
+        dlg = self._modal(f"Today's Flow · {plan['pyq_minutes']}m PYQ → {plan['break_minutes']}m Break → {plan['recall_minutes']}m Recall → Lectures", 580, 590)
+        tk.Label(dlg, text=f"{plan['remaining']} min left · {plan['studied']:.0f} min tracked · Recall {plan['recall_minutes']}m ({plan['covered_roots']} topics covered)",
+                 bg=CARD, fg=GREEN, font=("TkDefaultFont", 9, "bold")).pack(anchor="w", padx=16, pady=(14, 6))
+
+        if plan.get("bookmarks"):
+            bm_f = tk.Frame(dlg, bg=BG, highlightbackground=CARD_EDGE, highlightthickness=1)
+            bm_f.pack(fill="x", padx=16, pady=(0, 8))
+            tk.Label(bm_f, text=f"Bookmarked PYQs on GateTech: {plan['bookmarks']}", bg=BG, fg=GREEN, font=("TkDefaultFont", 9, "bold")).pack(side="left", padx=8, pady=6)
+            tk.Button(bm_f, text="Clear all", bg=BTN, fg=WHITE, relief="flat", padx=8,
+                      command=lambda: (self.coach.clear_bookmarks(None), dlg.destroy(), self.render(), self.show_plan())).pack(side="right", padx=6, pady=4)
+            tk.Button(bm_f, text="-1", bg=BTN, fg=WHITE, relief="flat", padx=8,
+                      command=lambda: (self.coach.clear_bookmarks(1), dlg.destroy(), self.render(), self.show_plan())).pack(side="right", padx=2, pady=4)
 
         b_row = tk.Frame(dlg, bg=CARD)
         b_row.pack(fill="x", padx=16, pady=(0, 10))
@@ -1155,29 +1670,46 @@ class LockInDesktop:
 
         for i, t in enumerate(plan["tasks"], 1):
             box = tk.Frame(dlg, bg=BG, highlightbackground=CARD_EDGE, highlightthickness=1)
-            box.pack(fill="x", padx=16, pady=5)
+            box.pack(fill="x", padx=16, pady=4)
             k = t.get("kind")
-            hdr = f"{i}. GateTech PYQs (website)" if k == "pyq_launch" else (
-                f"{i}. 5m Break (HUD countdown · 0 min logged)" if k == "break" else f"{i}. {t['minutes']}m · {t['label']} — {t['subject']} → {t['topic']}"
+            hdr = f"{i}. {t['minutes']}m · GateTech PYQs" if k == "pyq" else (
+                f"{i}. {t['minutes']}m · {t.get('display') or 'Break'} (0m logged)" if k == "break" else f"{i}. {t['minutes']}m · {t['label']} — {t['subject']} → {t['topic']}"
             )
             tk.Label(box, text=hdr, bg=BG, fg=AMBER if k == "break" else GREEN, font=("TkDefaultFont", 9, "bold")).pack(anchor="w", padx=10, pady=(6, 2))
-            tk.Label(box, text=t["steps"], bg=BG, fg=MUTED, wraplength=490, justify="left").pack(anchor="w", padx=10, pady=(0, 6))
+            tk.Label(box, text=t["steps"], bg=BG, fg=MUTED, wraplength=510, justify="left").pack(anchor="w", padx=10, pady=(0, 6))
             arow = tk.Frame(box, bg=BG)
             arow.pack(anchor="w", padx=10, pady=(0, 8))
             tk.Button(arow, text="Start", bg=AMBER if k == "break" else GREEN, fg=GREEN_DARK, relief="flat", padx=12,
                       command=lambda task=t: (dlg.destroy(), self.start_coach_task(task))).pack(side="left", padx=(0, 8))
-            if k == "pyq_launch":
-                tk.Button(arow, text="Already done", bg=BTN, fg=WHITE, relief="flat",
-                          command=lambda: (self.coach.mark_pyq_launched(), dlg.destroy(), self.render(), self.show_plan())).pack(side="left")
+            if k == "pyq":
+                tk.Button(arow, text="Skip PYQ today", bg=BTN, fg=WHITE, relief="flat",
+                          command=lambda: (self.coach.mark_pyq_done(skipped=True), dlg.destroy(), self.render(), self.show_plan())).pack(side="left")
             elif k == "break":
+                st = t.get("break_stage", "recall_break")
                 tk.Button(arow, text="Skip break", bg=BTN, fg=WHITE, relief="flat",
-                          command=lambda: (self.coach.mark_break_done(), dlg.destroy(), self.render(), self.show_plan())).pack(side="left")
+                          command=lambda stage=st: (self.coach.mark_break_done(stage=stage), dlg.destroy(), self.render(), self.show_plan())).pack(side="left")
+            elif k == "recall":
+                tk.Button(arow, text="Skip Recall today", bg=BTN, fg=WHITE, relief="flat",
+                          command=lambda: (self.coach.mark_recall_done(skipped=True), dlg.destroy(), self.render(), self.show_plan())).pack(side="left")
             elif k == "learn":
                 tk.Button(arow, text="Skip topic today", bg=BTN, fg=WHITE, relief="flat",
                           command=lambda s=t["subject"], tp=t["topic"]: (self.coach.skip_learn_topic(s, tp), dlg.destroy(), self.render(), self.show_plan())).pack(side="left")
 
+        completed = plan.get("completed_steps") or []
+        if completed:
+            cf = tk.Frame(dlg, bg=CARD)
+            cf.pack(fill="x", padx=16, pady=(6, 4))
+            tk.Label(cf, text="Completed / skipped today (restore anytime):", bg=CARD, fg=MUTED, font=("TkDefaultFont", 8, "bold")).pack(anchor="w")
+            for item in completed:
+                cr = tk.Frame(cf, bg=CARD)
+                cr.pack(fill="x", pady=2)
+                badge = "✓ Done" if item["state"] == "done" else "⏭ Skipped"
+                tk.Label(cr, text=f"{badge} · {item['label']}", bg=CARD, fg=WHITE, font=("TkDefaultFont", 8)).pack(side="left")
+                tk.Button(cr, text="Restore", bg=BTN, fg=GREEN, relief="flat", padx=8,
+                          command=lambda st=item["step"]: (self.coach.restore_step(st), dlg.destroy(), self.render(), self.show_plan())).pack(side="right")
+
         tk.Button(dlg, text="Open Syllabus & Stats", bg=BTN, fg=GREEN, relief="flat", padx=12, pady=6,
-                  command=lambda: (dlg.destroy(), self.show_syllabus())).pack(pady=10)
+                  command=lambda: (dlg.destroy(), self.show_syllabus())).pack(pady=8)
 
     def show_syllabus(self):
         dlg = self._modal("Syllabus Coverage & Time", 780, 500)
@@ -1405,7 +1937,7 @@ class LockInDesktop:
         populate()
 
     def show_settings(self):
-        dlg = self._modal("LOCK IN · Settings", 450, 380)
+        dlg = self._modal("LOCK IN · Settings", 450, 445)
         frm = tk.Frame(dlg, bg=CARD)
         frm.pack(fill="both", expand=True, padx=16, pady=14)
 
@@ -1430,17 +1962,27 @@ class LockInDesktop:
         e_goal.insert(0, str(min(240, self.cfg.get("goal_minutes", 180))))
         row(3, "Daily Target (max 240m)", e_goal)
 
+        e_pyq = tk.Spinbox(frm, from_=10, to=120, increment=5, bg=BG, fg=WHITE)
+        e_pyq.delete(0, "end")
+        e_pyq.insert(0, str(self.cfg.get("pyq_minutes", 40)))
+        row(4, "PYQ Session (min)", e_pyq)
+
+        e_brk = tk.Spinbox(frm, from_=1, to=30, increment=1, bg=BG, fg=WHITE)
+        e_brk.delete(0, "end")
+        e_brk.insert(0, str(self.cfg.get("break_minutes", 5)))
+        row(5, "Break Timer (min)", e_brk)
+
         e_url = tk.Entry(frm, bg=BG, fg=WHITE, insertbackground=GREEN)
         e_url.insert(0, self.cfg.get("pyq_url") or "https://www.gatetech.in/gate/pyq")
-        row(4, "GateTech PYQ URL", e_url)
+        row(6, "GateTech PYQ URL", e_url)
 
         hud_var = tk.BooleanVar(value=bool(self.cfg.get("hud_enabled", True)))
         tk.Checkbutton(frm, text="Auto-show floating HUD during study & breaks", variable=hud_var,
-                       bg=CARD, fg=WHITE, selectcolor=BTN_HOVER).grid(row=5, column=0, columnspan=2, sticky="w", pady=6)
+                       bg=CARD, fg=WHITE, selectcolor=BTN_HOVER).grid(row=7, column=0, columnspan=2, sticky="w", pady=6)
 
         top_var = tk.BooleanVar(value=bool(self.cfg.get("pinned", False)))
         tk.Checkbutton(frm, text="Keep main widget above other windows", variable=top_var,
-                       bg=CARD, fg=WHITE, selectcolor=BTN_HOVER).grid(row=6, column=0, columnspan=2, sticky="w", pady=4)
+                       bg=CARD, fg=WHITE, selectcolor=BTN_HOVER).grid(row=8, column=0, columnspan=2, sticky="w", pady=4)
         frm.columnconfigure(1, weight=1)
 
         def save():
@@ -1456,8 +1998,17 @@ class LockInDesktop:
                 g = max(60, min(240, int(e_goal.get())))
             except ValueError:
                 g = 180
+            try:
+                pm = max(10, min(120, int(e_pyq.get())))
+            except ValueError:
+                pm = 40
+            try:
+                bm = max(1, min(30, int(e_brk.get())))
+            except ValueError:
+                bm = 5
             self.ledger.save_settings(
                 display_name=nm, room_code=rc, member_id=mid, target=tdate, goal_minutes=g,
+                pyq_minutes=pm, break_minutes=bm,
                 pyq_url=e_url.get().strip() or "https://www.gatetech.in/gate/pyq",
                 hud_enabled=hud_var.get(), pinned=top_var.get(),
             )

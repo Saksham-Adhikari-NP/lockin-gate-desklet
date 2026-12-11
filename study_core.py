@@ -46,6 +46,7 @@ DEFAULTS = {
     "compact": False, "scale": 1.0, "x": None, "y": None,
     "topics": TOPICS, "topic": "Searching & Sorting", "selected_topics": {},
     "pyq_url": "https://www.gatetech.in/gate/pyq",
+    "pyq_minutes": 40, "break_minutes": 5,
     "auto_open_pyq": False,
     "hud_enabled": True, "hud_pinned": False, "hud_x": None, "hud_y": None,
     "display_name": "", "room_code": "", "member_id": "",
@@ -94,7 +95,12 @@ class Ledger:
         self.tz = resolve_tz(self.settings.get("timezone", "local"))
         with self.db:
             self.db.execute("UPDATE sessions SET ended=started WHERE ended IS NULL")
+        try:
+            self.db.execute("PRAGMA wal_checkpoint(PASSIVE)")
+        except sqlite3.Error:
+            pass
         self.active = None
+        self.paused_id = None
 
     def now(self):
         return datetime.now(self.tz)
@@ -133,6 +139,21 @@ class Ledger:
                 (subject, now.isoformat(), topic, activity),
             )
         self.active = cur.lastrowid
+        self.paused_id = None
+        return True
+
+    def resume(self, session_id, now=None):
+        """Re-attach an existing same-day paused session without creating a new row."""
+        now = now or self.now()
+        if self.active is not None or self.total(now.date()) >= CAP:
+            return False
+        row = self.db.execute("SELECT id FROM sessions WHERE id=?", (session_id,)).fetchone()
+        if not row:
+            return False
+        with self.db:
+            self.db.execute("UPDATE sessions SET ended=NULL WHERE id=?", (session_id,))
+        self.active = session_id
+        self.paused_id = None
         return True
 
     def credit(self, start, seconds):
@@ -207,6 +228,10 @@ class Ledger:
 
     def close(self):
         self.pause()
+        try:
+            self.db.execute("PRAGMA wal_checkpoint(PASSIVE)")
+        except sqlite3.Error:
+            pass
         self.db.close()
 
 

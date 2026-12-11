@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """LOCK IN — transparent GTK3 desktop widget + floating HUD for GATE CS 2028."""
 import argparse
+import faulthandler
 import fcntl
 import json
 import math
@@ -10,7 +11,9 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
+import traceback
 import webbrowser
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -29,13 +32,32 @@ from study_sync import RivalSync, build_payload, is_live, make_member_id, format
 
 BASE = Path(__file__).resolve().parent
 DATA = BASE / "data"
-W, FULL_H, MINI_H = 344, 740, 272
+W, FULL_H, MINI_H = 344, 778, 336
 GREEN = "#73e4a2"
 AMBER = "#f0b86e"
+RED = "#f06868"
 WHITE = "#eef5f1"
 MUTED = "#a4b8ae"
 COLORS = ["#24332e", "#1a5c3b", "#268a56", "#42c27a", "#88efac"]
 DEFAULT_PYQ_URL = "https://www.gatetech.in/gate/pyq"
+
+
+def log_error(context, exc=None):
+    """Append timestamped backend errors to data/backend.log (bounded size)."""
+    try:
+        DATA.mkdir(parents=True, exist_ok=True)
+        log_path = DATA / "backend.log"
+        if log_path.exists() and log_path.stat().st_size > 512 * 1024:
+            log_path.write_text(log_path.read_text(encoding="utf-8", errors="ignore")[-128 * 1024:], encoding="utf-8")
+        stamp = datetime.now().isoformat(timespec="seconds")
+        with open(log_path, "a", encoding="utf-8") as fh:
+            fh.write(f"[{stamp}] {context}\n")
+            if exc is not None:
+                traceback.print_exception(type(exc), exc, exc.__traceback__, file=fh)
+            else:
+                traceback.print_exc(file=fh)
+    except OSError:
+        pass
 
 
 def color(ctx, value, alpha=1):
@@ -137,13 +159,19 @@ class Widget(Gtk.Window):
         self.hits, self.heat_boxes = [], []
         self.running = False
         self.elapsed = 0.0
+        self.paused_session = None
         self.break_running = False
         self.break_remaining = 0.0
+        self.break_overtime = 0.0
+        self.break_stage = "recall_break"
         self.break_total = float(BREAK_MINUTES * 60)
         self.last_tick = time.monotonic()
         self.last_boot = self.boot_time()
         self.last_wall = ledger.now()
         self.break_notified = False
+        self.overtime_notified = False
+        self.break_overtime_notified = False
+        self._tray_alert_state = False
         self.message = "No bargaining. Just the next block."
         self.message_until = 0.0
         self.chart_subject = None
@@ -181,8 +209,8 @@ class Widget(Gtk.Window):
         self.show_all()
         self.add_tray()
         GLib.timeout_add(1000, self.tick)
-        signal.signal(signal.SIGTERM, lambda *_: GLib.idle_add(self.quit))
-        signal.signal(signal.SIGINT, lambda *_: GLib.idle_add(self.quit))
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, lambda *_: (self.quit(), GLib.SOURCE_REMOVE)[1])
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, lambda *_: (self.quit(), GLib.SOURCE_REMOVE)[1])
 
     @staticmethod
     def boot_time():
@@ -203,18 +231,71 @@ class Widget(Gtk.Window):
         self.area.queue_draw()
         self.update_hud()
 
+    def is_overtime(self):
+        return bool(self.running and self.task_target and self.elapsed >= self.task_target)
+
+    def overtime_seconds(self):
+        return max(0.0, self.elapsed - self.task_target) if self.is_overtime() else 0.0
+
+    def is_break_overtime(self):
+        return bool(self.break_running and self.break_overtime > 0.01)
+
+    def break_elapsed(self):
+        return max(0.0, self.break_total - self.break_remaining) + self.break_overtime
+
+    def is_alert_active(self):
+        return self.is_overtime() or self.is_break_overtime()
+
+    def has_paused_session(self):
+        if not self.paused_session:
+            return False
+        if self.paused_session.get("day") != str(self.ledger.now().date()):
+            self.paused_session = None
+            self.ledger.paused_id = None
+            return False
+        return True
+
+    def finalize_paused(self):
+        if self.paused_session:
+            self.paused_session = None
+            self.ledger.paused_id = None
+            self.elapsed = 0.0
+            self.current_task = None
+            self.task_target = None
+
+    def next_step(self):
+        if not hasattr(self, "coach"):
+            return None
+        plan = getattr(self, "coach_plan", None) or self.coach.plan()
+        return next((t for t in plan.get("tasks", []) if t.get("startable", True)), None)
+
     def _update_tray_tooltip(self):
         if not hasattr(self, "tray"):
             return
+        alert = self.is_alert_active()
+        if alert != self._tray_alert_state:
+            icon_file = BASE / ("icon-alert.svg" if alert else "icon.svg")
+            if icon_file.exists():
+                self.tray.set_from_file(str(icon_file))
+            self._tray_alert_state = alert
         subject = self.cfg.get("subject", "")
         topic = self.cfg.get("topic", "")
         leaf, _ = split_topic(topic)
-        if self.break_running:
-            self.tray.set_tooltip_text(f"LOCK IN · BREAK {format_clock(self.break_remaining, countdown=True)} (not counted)")
+        if self.is_break_overtime():
+            self.tray.set_tooltip_text(f"LOCK IN · BREAK {format_clock(self.break_elapsed())} / {int(self.break_total//60)}m · Click for next task")
+        elif self.break_running:
+            self.tray.set_tooltip_text(f"LOCK IN · BREAK {format_clock(self.break_elapsed())} / {int(self.break_total//60)}m (not counted)")
+        elif self.is_overtime():
+            kind_lbl = KINDS.get(self.current_task.get("kind", "study"), "Focus") if self.current_task else "Focus"
+            self.tray.set_tooltip_text(f"LOCK IN · {kind_lbl.upper()} {format_clock(self.elapsed)} / {int(self.task_target//60)}m · Click when ready to log")
         elif self.running:
-            secs = max(0, int(self.task_target - self.elapsed)) if self.task_target else int(self.elapsed)
-            clk = format_clock(secs, countdown=bool(self.task_target))
-            self.tray.set_tooltip_text(f"LOCK IN · {clk} · {leaf or subject}")
+            clk = format_clock(self.elapsed, countdown=False)
+            tgt = f" / {int(self.task_target//60)}m" if self.task_target else ""
+            self.tray.set_tooltip_text(f"LOCK IN · {clk}{tgt} · {leaf or subject}")
+        elif self.has_paused_session():
+            ps = self.paused_session
+            clk = format_clock(ps["elapsed"], countdown=False)
+            self.tray.set_tooltip_text(f"LOCK IN · PAUSED {clk} · Click HUD ▶ to resume")
         else:
             today_min = int(self.ledger.total() // 60)
             self.tray.set_tooltip_text(f"LOCK IN · {today_min}m today · right-click for controls")
@@ -287,8 +368,9 @@ class Widget(Gtk.Window):
         days_left = max(0, (target - today).days)
 
         # ── Header / Countdown panel (y=4..98) ──
+        alert = self.is_alert_active()
         self.panel(c, 4, 94)
-        self.text(c, "●  LOCK IN", 20, 14, 10, AMBER if self.break_running else GREEN, "Bold")
+        self.text(c, "●  LOCK IN", 20, 14, 10, RED if alert else (AMBER if self.break_running else GREEN), "Bold")
         self.text(c, "GATE / CS 2028", 20, 33, 8.5, MUTED)
         rivals = self.get_rivals()
         live_rivals = [r for r in rivals if is_live(r)]
@@ -306,15 +388,18 @@ class Widget(Gtk.Window):
         self.button(c, "HUD", 196, 13, 42, 23, self.toggle_hud, accent=GREEN if hud_on else None,
                     hint="Show / pin floating heads-up timer pill")
         self.button(c, "−" if not self.compact else "+", 244, 13, 24, 23, self.toggle_compact, hint="Collapse / expand")
-        self.button(c, "⚙", 274, 13, 24, 23, self.settings, hint="Settings, exam date, GateTech URL, HUD & opacity")
+        self.button(c, "⚙", 274, 13, 24, 23, self.settings, hint="Settings, exam date, PYQ/break timer, HUD & opacity")
         self.button(c, "⋯", 304, 13, 22, 23, self.context_menu, hint="Wallpaper widget controls")
         self.text(c, f"{days_left:,}", 19, 46, 27, WHITE, "Bold")
         self.text(c, "DAYS TO GO", 114, 55, 9, GREEN, "Bold")
         when = target.strftime("%d %b %Y")
         self.text(c, f"{when} · {'planning date*' if self.cfg['provisional'] else 'your exam date'}", 115, 74, 8, MUTED)
 
-        # ── Timer + Subtopic panel (y=104..266) ──
-        self.panel(c, 104, 162)
+        # ── Timer + Unified Daily Flow panel (y=104..286) ──
+        plan = self.coach_plan if hasattr(self, "coach") else None
+        pending = plan["pending"] if plan else None
+        next_task = next((t for t in plan["tasks"] if t.get("startable", True)), None) if plan else None
+        self.panel(c, 104, 182)
         subject = self.cfg["subject"]
         self.button(c, subject + "  ▾", 19, 113, 306, 24, self.subject_menu,
                     hint="Select a subject; changing it pauses and saves the current session")
@@ -322,21 +407,43 @@ class Widget(Gtk.Window):
         self.button(c, "↳  " + (topic or "Choose topic / subtopic") + "  ▾", 19, 141, 306, 22, self.topic_menu,
                     hint="Select a topic or subtopic; add your own from this menu")
 
-        if self.break_running:
-            caption = "BREAK · NOT COUNTED"
+        is_ot = self.is_overtime()
+        is_brk_ot = self.is_break_overtime()
+        is_paused = (not self.running and not self.break_running and self.has_paused_session())
+        if is_brk_ot:
+            caption = f"● BREAK · {int(self.break_total//60)}M OVER"
+            cap_col = RED
+            clock_str = format_clock(self.break_elapsed(), countdown=False)
+            clock_col = RED
+        elif self.break_running:
+            caption = f"BREAK · {int(self.break_total//60)}M LIMIT"
             cap_col = AMBER
-            clock_str = format_clock(self.break_remaining, countdown=True)
+            clock_str = format_clock(self.break_elapsed(), countdown=False)
             clock_col = AMBER
+        elif is_ot:
+            kind_lbl = KINDS.get(self.current_task["kind"], "Focus").upper() if self.current_task else "TIME UP"
+            caption = f"● {kind_lbl} · {int(self.task_target//60)}M HIT"
+            cap_col = RED
+            clock_str = format_clock(self.elapsed, countdown=False)
+            clock_col = RED
         elif self.running and self.task_target and self.current_task:
-            caption = KINDS.get(self.current_task["kind"], "Focus").upper() + " · TIME LEFT"
+            caption = f"{KINDS.get(self.current_task['kind'], 'Focus').upper()} · {int(self.task_target//60)}M GOAL"
             cap_col = GREEN
-            clock_str = format_clock(max(0, self.task_target - self.elapsed), countdown=True)
+            clock_str = format_clock(self.elapsed, countdown=False)
             clock_col = WHITE
         elif self.running:
             caption = "RECORDING"
             cap_col = GREEN
             clock_str = format_clock(self.elapsed, countdown=False)
             clock_col = WHITE
+        elif is_paused:
+            ps = self.paused_session
+            kind_lbl = KINDS.get(ps.get("activity", "study"), "Focus").upper()
+            tgt = f" · {int(ps['target']//60)}M" if ps.get("target") else ""
+            caption = f"PAUSED · {kind_lbl}{tgt}"
+            cap_col = AMBER
+            clock_str = format_clock(ps["elapsed"], countdown=False)
+            clock_col = AMBER
         else:
             caption = "READY WHEN YOU ARE"
             cap_col = MUTED
@@ -354,10 +461,20 @@ class Widget(Gtk.Window):
 
         leaf, parent = split_topic(topic)
         today_min = int(total // 60)
-        if self.break_running:
-            self.text(c, "5-MIN BREAK", 177, 168, 7, AMBER, "Bold", width=148)
+        if is_brk_ot:
+            nxt_lbl = (next_task["label"] if next_task else "Next task")
+            self.text(c, "BREAK FINISHED", 177, 168, 7, RED, "Bold", width=148)
+            self.text(c, "Ready to resume", 177, 180, 9.5, WHITE, "Bold", width=148)
+            self.text(c, f"Next: {nxt_lbl}", 177, 196, 7.5, RED, "Normal", width=148)
+        elif self.break_running:
+            nxt_lbl = "Recall" if self.break_stage == "pyq_break" else "Lectures"
+            self.text(c, f"{int(self.break_total//60)}-MIN BREAK", 177, 168, 7, AMBER, "Bold", width=148)
             self.text(c, "Stand up & hydrate", 177, 180, 9.5, WHITE, "Bold", width=148)
-            self.text(c, "Next: Lectures", 177, 196, 7.5, AMBER, "Normal", width=148)
+            self.text(c, f"Next: {nxt_lbl}", 177, 196, 7.5, AMBER, "Normal", width=148)
+        elif is_ot:
+            self.text(c, "TIME LIMIT HIT", 177, 168, 7, RED, "Bold", width=148)
+            self.text(c, leaf or short_subject(subject), 177, 180, 9.5, WHITE, "Bold", width=148)
+            self.text(c, "Finish & log when ready", 177, 196, 7.5, RED, "Normal", width=148)
         else:
             self.text(c, "SUBTOPIC", 177, 168, 7, MUTED, "Bold", width=148)
             self.text(c, leaf or short_subject(subject), 177, 180, 9.5, WHITE, "Bold", width=148)
@@ -377,7 +494,7 @@ class Widget(Gtk.Window):
         frac = max(0.0, min(1.0, total / denom))
         if frac > 0.002:
             rounded(c, bar_x, bar_y, max(4, bar_w * frac), bar_h, 2)
-            color(c, GREEN if total >= 3600 else "#459e73", .95)
+            color(c, RED if alert else (GREEN if total >= 3600 else "#459e73"), .95)
             c.fill()
         mark_x = bar_x + bar_w * min(1.0, 3600 / denom)
         color(c, WHITE, .65)
@@ -386,55 +503,189 @@ class Widget(Gtk.Window):
         c.line_to(mark_x, bar_y + bar_h + 1.5)
         c.stroke()
 
-        if self.break_running:
-            self.button(c, "⏭  SKIP BREAK", 20, 226, 205, 32, self.skip_break, True,
-                        hint="End break early and move on to lectures", accent=AMBER)
+        # Unified daily-flow strip (y=224..242) — visible in BOTH compact & expanded modes
+        if pending:
+            strip_txt = f"LOG PENDING · {KINDS.get(pending['activity'], 'Session')}"
+            strip_col = AMBER
+            strip_btn = ("PLAN", self.show_coach_plan, None, "Open today's plan & step controls")
+        elif is_ot:
+            strip_txt = "● Time limit done · saving overtime calmly"
+            strip_col = RED
+            strip_btn = ("PLAN", self.show_coach_plan, None, "Open today's plan")
+        elif is_brk_ot:
+            strip_txt = "● Break done · click START NEXT to continue"
+            strip_col = RED
+            strip_btn = ("SKIP ⏭", self.skip_break, AMBER, "Dismiss break without starting next")
+        elif self.break_running:
+            strip_txt = "Break timer active · not counted in study ledger"
+            strip_col = AMBER
+            strip_btn = ("SKIP ⏭", self.skip_break, AMBER, "Skip break and move to next step")
+        elif self.running:
+            k_lbl = KINDS.get(self.current_task["kind"], "Focus") if self.current_task else "Free Focus"
+            strip_txt = f"Active · {k_lbl} ({today_min}/{budget_min}m today)"
+            strip_col = GREEN
+            strip_btn = ("PYQ ↗", self.open_gatetech_pyqs, None, "Open gatetech.in/gate/pyq in Brave")
+        elif is_paused:
+            strip_txt = "Paused · Resume same session or Finish"
+            strip_col = AMBER
+            strip_btn = ("PLAN", self.show_coach_plan, None, "Open plan or start a newer task")
+        elif next_task:
+            nk = next_task.get("kind")
+            if nk == "pyq":
+                bm = plan.get("bookmarks", 0)
+                strip_txt = f"NEXT · {next_task['minutes']}m PYQ" + (f" · {bm} bookmarked" if bm else " (GateTech)")
+                strip_col = GREEN
+                strip_btn = ("SKIP ⏭", self.skip_current_step, None, "Skip PYQs for today (restore anytime in PLAN)")
+            elif nk == "break":
+                strip_txt = f"NEXT · {next_task['minutes']}m Break"
+                strip_col = AMBER
+                strip_btn = ("SKIP ⏭", self.skip_current_step, AMBER, "Skip this break and jump to next step")
+            elif nk == "recall":
+                strip_txt = f"NEXT · {next_task['minutes']}m Recall · {split_topic(next_task['topic'])[0]}"
+                strip_col = GREEN
+                strip_btn = ("SKIP ⏭", self.skip_current_step, None, "Skip Recall for today (vanishes until restored in PLAN)")
+            else:
+                strip_txt = f"NEXT · Lectures · {split_topic(next_task['topic'])[0]}"
+                strip_col = GREEN
+                strip_btn = ("PLAN", self.show_coach_plan, None, "Open today's plan, skips & overdue reviews")
         else:
-            self.button(c, "Ⅱ  PAUSE & SAVE" if self.running else "▶  START FOCUS", 20, 226, 205, 32, self.toggle, True)
-        self.button(c, "RATE" if hasattr(self, "coach") else "↗  LOG", 234, 226, 90, 32,
-                    self.rate_session if hasattr(self, "coach") else self.history,
-                    hint="Rate basics, solving & question count; study minutes are already saved")
+            strip_txt = "Daily flow done · Free focus available"
+            strip_col = MUTED
+            strip_btn = ("PLAN", self.show_coach_plan, None, "Open today's plan & restore any skipped step")
+
+        self.text(c, strip_txt, 20, 226, 7.6, strip_col, "Bold", width=238)
+        self.button(c, strip_btn[0], 264, 223, 60, 19, strip_btn[1], accent=strip_btn[2], hint=strip_btn[3])
+
+        # Primary unified action button row (y=248..280)
+        if is_brk_ot:
+            self.button(c, "▶  START NEXT", 20, 248, 205, 32, self.finish_break_and_next, True,
+                        hint="Finish break and start the next step", accent=RED)
+        elif self.break_running:
+            self.button(c, "⏭  SKIP BREAK", 20, 248, 205, 32, self.skip_break, True,
+                        hint="End break early and advance to next step", accent=AMBER)
+        elif is_ot:
+            self.button(c, "✓  FINISH & LOG", 20, 248, 205, 32, self.toggle, True,
+                        hint="Stop session and open quick check-in", accent=RED)
+        elif self.running:
+            self.button(c, "Ⅱ  PAUSE & LOG", 20, 248, 205, 32, self.toggle, True,
+                        hint="Finish session and open quick check-in (use HUD Ⅱ to pause without ending)")
+        elif is_paused:
+            self.button(c, "▶  RESUME SESSION", 20, 248, 205, 32, self.resume_paused, True,
+                        hint="Resume the same paused session without creating a new one", accent=GREEN)
+        elif pending:
+            self.button(c, "★  LOG LAST SESSION", 20, 248, 205, 32, self.rate_session, True,
+                        hint="Log the completed session to move to the next step", accent=AMBER)
+        elif next_task:
+            nk = next_task.get("kind")
+            if nk == "pyq":
+                p_lbl, p_acc = f"▶  START PYQ · {next_task['minutes']}M", GREEN
+                p_hint = "Starts timed PYQ session and opens gatetech.in in Brave"
+            elif nk == "break":
+                p_lbl, p_acc = f"▶  START {next_task['minutes']}M BREAK", AMBER
+                p_hint = "Starts break countdown (not counted in study ledger)"
+            elif nk == "recall":
+                p_lbl, p_acc = f"▶  RECALL · {next_task['minutes']}M", GREEN
+                p_hint = f"Starts {next_task['minutes']}m Recall on {next_task['topic']}"
+            else:
+                p_lbl, p_acc = "▶  START LECTURE", GREEN
+                p_hint = f"Starts Lecture block on {next_task['topic']}"
+            self.button(c, p_lbl, 20, 248, 205, 32, self.toggle, True, hint=p_hint, accent=p_acc)
+        else:
+            self.button(c, "▶  START FOCUS", 20, 248, 205, 32, self.toggle, True,
+                        hint="Start a focus session on the selected topic")
+
+        if is_paused:
+            self.button(c, "✓ FINISH", 234, 248, 90, 32, self.finish_paused, accent=AMBER,
+                        hint="End the paused session and open quick check-in")
+        elif self.compact:
+            self.button(c, "PLAN", 234, 248, 90, 32, self.show_coach_plan,
+                        hint="Open today's flow, restore skipped steps, bookmarks & syllabus")
+        else:
+            self.button(c, "RATE" if hasattr(self, "coach") else "↗  LOG", 234, 248, 90, 32,
+                        self.rate_session if hasattr(self, "coach") else self.history,
+                        hint="Log/rate session; study minutes are already saved")
+
+        # ── Compact Mode Live Rival Strip (y=292..330) — visible WITHOUT expanding! ──
+        me_summary = build_payload(self.ledger, getattr(self, "coach", None), self.running, self.break_running,
+                                   self.current_task, self.cfg.get("display_name") or "You")
         if self.compact:
+            self.panel(c, 292, 38)
+            if rivals:
+                rv = live_rivals[0] if live_rivals else rivals[0]
+                rname = (rv.get("name") or "Friend").strip().split()[0][:12]
+                my_t = int(me_summary["today_min"])
+                rv_t = int(rv.get("today_min", 0)) if rv.get("day") == str(today) else 0
+                if is_live(rv):
+                    rsub = split_topic(rv.get("topic", ""))[0] or short_subject(rv.get("subject", ""))
+                    self.text(c, f"● {rname.upper()} LIVE · {rsub}", 20, 297, 8, GREEN, "Bold", width=246)
+                    self.text(c, f"You {my_t}m  ·  {rname} {rv_t}m today", 20, 313, 7.5, WHITE, "Normal", width=246)
+                    self.button(c, "VS ↗", 274, 301, 51, 20, self.show_rivals, accent=GREEN,
+                                hint="Opponent is online! Click for full Rival Scoreboard & Diff")
+                elif rv.get("on_break"):
+                    self.text(c, f"● {rname.upper()} · 5M BREAK", 20, 297, 8, AMBER, "Bold", width=246)
+                    self.text(c, f"You {my_t}m  ·  {rname} {rv_t}m today", 20, 313, 7.5, MUTED, "Normal", width=246)
+                    self.button(c, "VS ↗", 274, 301, 51, 20, self.show_rivals, accent=AMBER,
+                                hint="Click for Rival Scoreboard & Diff")
+                else:
+                    self.text(c, f"VS {rname.upper()} · seen {format_seen(rv.get('updated_at'))}", 20, 297, 7.8, MUTED, "Bold", width=246)
+                    self.text(c, f"You {my_t}m  ·  {rname} {rv_t}m today", 20, 313, 7.5, MUTED, "Normal", width=246)
+                    self.button(c, "VS ↗", 274, 301, 51, 20, self.show_rivals,
+                                hint="Click for Rival Scoreboard & Diff")
+            else:
+                self.text(c, "RIVAL TRACKER · Click to link room", 20, 304, 8, MUTED, "Bold", width=246)
+                self.button(c, "VS ↗", 274, 301, 51, 20, self.show_rivals, hint="Open Rival Tracker")
+            self.hits.append((10, 292, 324, 38, self.show_rivals, "Click for full Rival Scoreboard & Syllabus Diff"))
             return False
 
-        # ── Coach / Daily Ritual panel (y=272..378) ──
-        self.panel(c, 272, 106)
+        # ── Coach / Daily Ritual panel (y=292..404) ──
+        self.panel(c, 292, 112)
         if hasattr(self, "coach"):
-            plan = self.coach_plan
-            pending = plan["pending"]
-            task = next((t for t in plan["tasks"] if t.get("startable", True)), None)
+            task = next_task
             due_count = plan.get("due_count", 0)
+            bm_count = plan.get("bookmarks", 0)
             if pending:
-                title = "RATE THE LAST SESSION"
-                name = pending["topic"]
-                subtitle = "Basics + solving + question count."
-                primary_lbl = "RATE NOW"
-                primary_accent = GREEN
+                title = "LOG THE LAST SESSION"
+                name = pending["topic"] or KINDS.get(pending["activity"], "PYQ Session")
+                subtitle = "Difficulty & bookmarks (PYQ) or quick rating."
+                primary_lbl = "LOG NOW"
+                primary_accent = AMBER
+            elif is_brk_ot:
+                title = "● BREAK OVER · READY FOR NEXT"
+                name = f"{format_clock(self.break_elapsed())} / {int(self.break_total//60)}m · not counted"
+                subtitle = "Click START NEXT when ready to resume studying."
+                primary_lbl = "▶ START NEXT"
+                primary_accent = RED
             elif self.break_running:
                 title = "BREAK IN PROGRESS · NOT COUNTED"
-                name = f"{format_clock(self.break_remaining, countdown=True)} left · stand up"
-                subtitle = "Timer runs on HUD. Lectures queue next."
+                name = f"{format_clock(self.break_elapsed())} / {int(self.break_total//60)}m · stand up"
+                subtitle = "Calm red light will appear when break limit hits."
                 primary_lbl = "⏭ SKIP BREAK"
                 primary_accent = AMBER
+            elif is_ot:
+                title = "● TIME LIMIT REACHED · OVERTIME"
+                name = f"{format_clock(self.elapsed)} / {int(self.task_target//60)}m · finish calmly"
+                subtitle = "Click FINISH & LOG when done to switch task or break."
+                primary_lbl = "✓ FINISH & LOG"
+                primary_accent = RED
             elif task:
                 kind = task.get("kind")
-                if kind == "pyq_launch":
-                    title = "START DAY · PYQS ON GATETECH"
-                    name = "Open gatetech.in PYQs"
-                    subtitle = "Tracked on gatetech.in · timer stays off here."
-                    primary_lbl = "↗ OPEN PYQS"
+                if kind == "pyq":
+                    title = f"NEXT · {task['minutes']} MIN · GATETECH PYQS"
+                    name = f"Timed {task['minutes']}m PYQ session"
+                    subtitle = f"{bm_count} bookmarked on GateTech · red light at {task['minutes']}m." if bm_count else f"Opens gatetech.in · red light at {task['minutes']}m."
+                    primary_lbl = f"▶ {task['minutes']}M PYQ"
                     primary_accent = GREEN
                 elif kind == "break":
-                    title = "NEXT · 5 MIN · BREAK"
-                    name = "5-min break · timer only"
-                    subtitle = "Stand up & stretch. HUD counts down; 0m logged."
-                    primary_lbl = "▶ 5M BREAK"
+                    title = f"NEXT · {task['minutes']} MIN · BREAK"
+                    name = task.get("display") or f"{task['minutes']}-min break · timer only"
+                    subtitle = "Stand up & stretch. 0m logged; skip anytime."
+                    primary_lbl = f"▶ {task['minutes']}M BREAK"
                     primary_accent = AMBER
                 elif kind == "recall":
                     title = f"NEXT · {task['minutes']} MIN · RECALL BASICS"
                     name = task["topic"]
                     subtitle = f"{short_subject(task['subject'])} · {task['why']}"
-                    primary_lbl = "▶ RECALL"
+                    primary_lbl = f"▶ {task['minutes']}M RECALL"
                     primary_accent = GREEN
                 else:
                     title = f"NEXT · {task['minutes']} MIN · LECTURES"
@@ -443,38 +694,60 @@ class Widget(Gtk.Window):
                     primary_lbl = "▶ LECTURE"
                     primary_accent = GREEN
             else:
-                title = "OFF TODAY" if plan["off"] else "NO MORE REQUIRED TASKS"
-                name = "No catch-up debt. Tomorrow starts fresh."
-                subtitle = "Adjust available time in PLAN if your day changes."
+                title = "OFF TODAY" if plan["off"] else "DAILY FLOW COMPLETE"
+                name = "No remaining required steps today."
+                subtitle = "Restore skipped steps or adjust budget anytime in PLAN."
                 primary_lbl = "OPEN PLAN"
                 primary_accent = GREEN
 
-            self.text(c, title, 20, 282, 7.8, primary_accent, "Bold", width=240 if due_count else 305)
+            badge_w = 0
+            if bm_count:
+                self.button(c, f"{bm_count} BM", 214 if due_count else 272, 299, 53, 18, self.show_coach_plan,
+                            accent=GREEN, hint=f"{bm_count} bookmarked PYQ(s) on GateTech waiting for revisit")
+                badge_w += 58
             if due_count:
-                self.button(c, f"{due_count} DUE", 272, 279, 53, 18, self.show_coach_plan,
+                self.button(c, f"{due_count} DUE", 272, 299, 53, 18, self.show_coach_plan,
                             accent=AMBER, hint=f"{due_count} overdue spaced reviews — click to open PLAN")
-            self.text(c, name, 20, 300, 10.5, WHITE, "Bold", width=304)
-            self.text(c, subtitle, 20, 319, 8, MUTED, width=305)
-            primary_act = self.skip_break if (self.break_running and not pending) else self.coach_next
-            self.button(c, primary_lbl, 20, 344, 114, 25, primary_act, True, accent=primary_accent)
-            self.button(c, "PLAN", 140, 344, 56, 25, self.show_coach_plan,
-                        hint="View block progress, ritual, overdue reviews & daily budget")
-            self.button(c, "PYQ ↗", 202, 344, 48, 25, self.open_gatetech_pyqs,
-                        hint="Open gatetech.in/gate/pyq in Brave (untracked here)")
-            covered = self.coach.covered(subject, topic)
-            self.button(c, ("✓ " if covered else "□ ") + "Done", 256, 344, 69, 25, self.toggle_covered,
-                        hint="Tick the currently selected topic as covered; minutes alone never tick it")
-        else:
-            self.text(c, "TODAY’S CONTRACT", 20, 286, 9, MUTED, "Bold")
-            self.text(c, f"{int(total//60)} / {self.cfg['goal_minutes']} min", 20, 308, 17, WHITE, "Bold")
-            self.button(c, "✓" if self.ledger.mission_done() else "□", 19, 346, 22, 22, self.mission)
-            self.text(c, self.cfg["mission"], 49, 349, 9, MUTED, width=270)
+                badge_w += 58
 
-        # ── Always-Visible Rival Card (y=384..472) ──
-        self.panel(c, 384, 88)
+            self.text(c, title, 20, 302, 7.8, primary_accent, "Bold", width=305 - badge_w)
+            self.text(c, name, 20, 320, 10.5, WHITE, "Bold", width=304)
+            self.text(c, subtitle, 20, 339, 8, MUTED, width=305)
+
+            if is_brk_ot and not pending:
+                primary_act = self.finish_break_and_next
+            elif self.break_running and not pending:
+                primary_act = self.skip_break
+            elif is_ot and not pending:
+                primary_act = self.toggle
+            else:
+                primary_act = self.coach_next
+
+            self.button(c, primary_lbl, 20, 368, 114, 25, primary_act, True, accent=primary_accent)
+            if not pending and not self.running and not self.break_running and task and task.get("skippable"):
+                self.button(c, "SKIP ⏭", 140, 368, 56, 25, self.skip_current_step,
+                            hint="Skip this step for today (hides it; restore anytime in PLAN)")
+                self.button(c, "PLAN", 202, 368, 56, 25, self.show_coach_plan,
+                            hint="View full flow, restore skipped steps, bookmarks & daily budget")
+                self.button(c, "PYQ ↗", 264, 368, 61, 25, self.open_gatetech_pyqs,
+                            hint="Open gatetech.in/gate/pyq in Brave")
+            else:
+                self.button(c, "PLAN", 140, 368, 56, 25, self.show_coach_plan,
+                            hint="View full flow, restore skipped steps, bookmarks & daily budget")
+                self.button(c, "PYQ ↗", 202, 368, 48, 25, self.open_gatetech_pyqs,
+                            hint="Open gatetech.in/gate/pyq in Brave")
+                covered = self.coach.covered(subject, topic)
+                self.button(c, ("✓ " if covered else "□ ") + "Cov", 256, 368, 69, 25, self.toggle_covered,
+                            hint="Mark selected topic covered in syllabus (separate from daily Recall)")
+        else:
+            self.text(c, "TODAY’S CONTRACT", 20, 306, 9, MUTED, "Bold")
+            self.text(c, f"{int(total//60)} / {self.cfg['goal_minutes']} min", 20, 328, 17, WHITE, "Bold")
+            self.button(c, "✓" if self.ledger.mission_done() else "□", 19, 366, 22, 22, self.mission)
+            self.text(c, self.cfg["mission"], 49, 369, 9, MUTED, width=270)
+
+        # ── Always-Visible Rival Card (y=410..498) ──
+        self.panel(c, 410, 88)
         all_days = self.ledger.days()
-        me_summary = build_payload(self.ledger, getattr(self, "coach", None), self.running, self.break_running,
-                                   self.current_task, self.cfg.get("display_name") or "You")
         if rivals:
             rv = live_rivals[0] if live_rivals else rivals[0]
             rname = (rv.get("name") or "Friend").strip().split()[0][:12]
@@ -488,72 +761,72 @@ class Widget(Gtk.Window):
             else:
                 hdr_txt = f"VS {rname.upper()} · seen {format_seen(rv.get('updated_at'))}"
                 hdr_col = MUTED
-            self.text(c, hdr_txt, 20, 392, 7.8, hdr_col, "Bold", width=248)
-            self.button(c, "DIFF ↗", 274, 389, 51, 18, self.show_rivals,
+            self.text(c, hdr_txt, 20, 418, 7.8, hdr_col, "Bold", width=248)
+            self.button(c, "DIFF ↗", 274, 415, 51, 18, self.show_rivals,
                         accent=GREEN if is_live(rv) else None, hint="Open full Rival Scoreboard & Syllabus Diff")
 
             my_t = int(me_summary["today_min"])
             my_wk = me_summary["week_min"] / 60.0
             rv_t = int(rv.get("today_min", 0)) if rv.get("day") == str(today) else 0
             rv_wk = float(rv.get("week_min", 0)) / 60.0
-            self.text(c, f"YOU  {my_t}m · {my_wk:.1f}h wk", 20, 411, 8, GREEN, "Bold", width=148)
-            self.text(c, f"{rname.upper()}  {rv_t}m · {rv_wk:.1f}h wk", 176, 411, 8, AMBER, "Bold", width=148)
+            self.text(c, f"YOU  {my_t}m · {my_wk:.1f}h wk", 20, 437, 8, GREEN, "Bold", width=148)
+            self.text(c, f"{rname.upper()}  {rv_t}m · {rv_wk:.1f}h wk", 176, 437, 8, AMBER, "Bold", width=148)
 
             # Dual daily race bars (toward 4h cap with 3h target ticks)
             for bx, val_m, bar_col in [(20, my_t, GREEN), (176, rv_t, AMBER)]:
                 bw = 148
-                rounded(c, bx, 426, bw, 4, 2)
+                rounded(c, bx, 452, bw, 4, 2)
                 color(c, "#24332e", .95)
                 c.fill()
                 rf = max(0.0, min(1.0, val_m / 240.0))
                 if rf > 0.005:
-                    rounded(c, bx, 426, max(4, bw * rf), 4, 2)
+                    rounded(c, bx, 452, max(4, bw * rf), 4, 2)
                     color(c, bar_col, .92)
                     c.fill()
                 # 3h (180m) daily target tick
                 tx = bx + bw * (180.0 / 240.0)
                 color(c, WHITE, .5)
                 c.set_line_width(1)
-                c.move_to(tx, 425)
-                c.line_to(tx, 431)
+                c.move_to(tx, 451)
+                c.line_to(tx, 457)
                 c.stroke()
 
             f_ahead, y_ahead, both_cnt = syllabus_diff_summary(me_summary["covered"], rv.get("covered") or [])
             my_root_cov = len([k for k in me_summary["covered"] if " / " not in k.split("\n", 1)[-1]])
             rv_root_cov = len([k for k in (rv.get("covered") or []) if " / " not in k.split("\n", 1)[-1]])
             self.text(c, f"SYLLABUS  You {my_root_cov} · {rname} {rv_root_cov}   ·   14d green: {me_summary['earned_14d']} vs {rv.get('earned_14d', 0)}",
-                      20, 436, 7.6, WHITE, "Normal", width=305)
+                      20, 462, 7.6, WHITE, "Normal", width=305)
             if f_ahead:
                 shown = ", ".join(f_ahead[:3]) + (f" +{len(f_ahead)-3}" if len(f_ahead) > 3 else "")
-                self.text(c, f"{rname} ahead: {shown}", 20, 452, 7.8, AMBER, "Bold", width=305)
+                self.text(c, f"{rname} ahead: {shown}", 20, 478, 7.8, AMBER, "Bold", width=305)
             elif y_ahead:
                 shown = ", ".join(y_ahead[:3]) + (f" +{len(y_ahead)-3}" if len(y_ahead) > 3 else "")
-                self.text(c, f"You lead: {shown}", 20, 452, 7.8, GREEN, "Bold", width=305)
+                self.text(c, f"You lead: {shown}", 20, 478, 7.8, GREEN, "Bold", width=305)
             else:
-                self.text(c, f"Syllabus tied ({both_cnt} covered together) · click for full diff", 20, 452, 7.6, MUTED, width=305)
+                self.text(c, f"Syllabus tied ({both_cnt} covered together) · click for full diff", 20, 478, 7.6, MUTED, width=305)
         else:
             rc = (self.cfg.get("room_code") or "").strip()
-            self.text(c, f"RIVAL ROOM · {rc}" if rc else "RIVAL TRACKER · NOT LINKED", 20, 394, 8, GREEN if rc else MUTED, "Bold", width=240)
-            self.button(c, "OPEN ↗", 268, 390, 57, 19, self.show_rivals, accent=GREEN if rc else None, hint="Open Rival Tracker & Room Code")
-            self.text(c, "Waiting for your friend to sync…" if rc else "Share a Room Code to race head-to-head", 20, 417, 9.5, WHITE, "Bold", width=304)
-            self.text(c, "Hours, weekly race & syllabus diff appear right here automatically.", 20, 439, 7.8, MUTED, width=304)
-        self.hits.append((10, 384, 324, 88, self.show_rivals, "Click for full Rival Scoreboard & Syllabus Diff"))
+            self.text(c, f"RIVAL ROOM · {rc}" if rc else "RIVAL TRACKER · NOT LINKED", 20, 420, 8, GREEN if rc else MUTED, "Bold", width=240)
+            self.button(c, "OPEN ↗", 268, 416, 57, 19, self.show_rivals, accent=GREEN if rc else None, hint="Open Rival Tracker & Room Code")
+            self.text(c, "Waiting for your friend to sync…" if rc else "Share a Room Code to race head-to-head", 20, 443, 9.5, WHITE, "Bold", width=304)
+            self.text(c, "Hours, weekly race & syllabus diff appear right here automatically.", 20, 465, 7.8, MUTED, width=304)
+        self.hits.append((10, 410, 324, 88, self.show_rivals, "Click for full Rival Scoreboard & Syllabus Diff"))
 
-        # ── Heatmap panel (y=478..604) ──
-        self.panel(c, 478, 126)
+        # ── Heatmap panel (y=504..630) ──
+        self.panel(c, 504, 126)
         active = sum(1 for d, s in all_days.items() if shade(s) > 0 and str(today - timedelta(days=181)) <= d <= str(today))
-        self.text(c, "SHOW UP. LEAVE A MARK.", 20, 487, 8.5, MUTED, "Bold")
-        self.text(c, f"{active} earned days", 236, 488, 8, GREEN)
+        self.text(c, "SHOW UP. LEAVE A MARK.", 20, 513, 8.5, MUTED, "Bold")
+        self.text(c, f"{active} earned days", 236, 514, 8, GREEN)
         start = today - timedelta(days=today.weekday() + 25 * 7)
         previous_month = None
         for col in range(26):
             dt = start + timedelta(days=col * 7)
             if dt.month != previous_month:
-                self.text(c, dt.strftime("%b"), 46 + col * 10.5, 504, 6.8, MUTED)
+                self.text(c, dt.strftime("%b"), 46 + col * 10.5, 530, 6.8, MUTED)
                 previous_month = dt.month
             for row in range(7):
                 day = dt + timedelta(days=row)
-                x, y = 46 + col * 10.5, 518 + row * 8.4
+                x, y = 46 + col * 10.5, 544 + row * 8.4
                 seconds = all_days.get(str(day), 0)
                 rounded(c, x, y, 7.8, 6.6, 1.5)
                 color(c, COLORS[shade(seconds)], .25 if day > today else 1)
@@ -566,23 +839,23 @@ class Widget(Gtk.Window):
                 if day <= today:
                     self.heat_boxes.append((x, y, 9, 8.4, day, seconds))
         for row, label in [(0, "M"), (2, "W"), (4, "F")]:
-            self.text(c, label, 23, 516 + row * 8.4, 6.8, MUTED)
-        self.text(c, "<1h", 215, 584, 7, MUTED)
+            self.text(c, label, 23, 542 + row * 8.4, 6.8, MUTED)
+        self.text(c, "<1h", 215, 610, 7, MUTED)
         for i, cl in enumerate(COLORS):
-            rounded(c, 239 + i * 12, 585, 9, 6.8, 1.5)
+            rounded(c, 239 + i * 12, 611, 9, 6.8, 1.5)
             color(c, cl)
             c.fill()
-        self.text(c, "4h", 303, 584, 7, MUTED)
-        self.hits.append((20, 502, 305, 80, self.history, "Click for daily subject totals and submissions"))
+        self.text(c, "4h", 303, 610, 7, MUTED)
+        self.hits.append((20, 528, 305, 80, self.history, "Click for daily subject totals and submissions"))
 
-        # ── 14-day Trend Graph panel (y=610..702) ──
-        self.panel(c, 610, 92)
-        self.text(c, "TIME / LAST 14 DAYS", 20, 619, 8.5, MUTED, "Bold")
+        # ── 14-day Trend Graph panel (y=636..728) ──
+        self.panel(c, 636, 92)
+        self.text(c, "TIME / LAST 14 DAYS", 20, 645, 8.5, MUTED, "Bold")
         self.button(c, "ALL" if self.chart_subject is None else ("TOPIC" if self.chart_topic is not None else "SUBJ"),
-                    268, 616, 57, 20, self.toggle_chart,
+                    268, 642, 57, 20, self.toggle_chart,
                     hint="Cycle graph: all study / selected subject / selected topic")
         series = self.ledger.days(self.chart_subject, self.chart_topic)
-        left, top, bottom, right = 46, 641, 681, 315
+        left, top, bottom, right = 46, 667, 707, 315
         for hours in (0, 2, 4):
             y = bottom - (bottom - top) * hours / 4
             color(c, "#94b7a4", .18)
@@ -611,11 +884,17 @@ class Widget(Gtk.Window):
         for x, y in points:
             c.arc(x, y, 2, 0, 2 * math.pi)
             c.fill()
-        self.text(c, (today - timedelta(days=13)).strftime("%d %b"), left, 686, 6.8, MUTED)
-        self.text(c, today.strftime("%d %b"), right - 32, 686, 6.8, MUTED)
+        self.text(c, (today - timedelta(days=13)).strftime("%d %b"), left, 712, 6.8, MUTED)
+        self.text(c, today.strftime("%d %b"), right - 32, 712, 6.8, MUTED)
 
-        # ── Footer status line (y=708..738) ──
-        if time.monotonic() < self.message_until and self.message:
+        # ── Footer status line (y=734..768) ──
+        if is_ot:
+            footer_msg = f"● TIME LIMIT HIT ({format_clock(self.elapsed)} / {int(self.task_target//60)}m) · FINISH WHEN READY"
+            footer_col = RED
+        elif is_brk_ot:
+            footer_msg = f"● BREAK OVER ({format_clock(self.break_elapsed())} / {int(self.break_total//60)}m) · CLICK START NEXT"
+            footer_col = RED
+        elif time.monotonic() < self.message_until and self.message:
             footer_msg = self.message
             footer_col = AMBER if self.break_running else GREEN
         elif total >= CAP:
@@ -628,8 +907,11 @@ class Widget(Gtk.Window):
         else:
             footer_msg = f"TODAY {today_min}/{budget_min} MIN · 4H CEILING"
             footer_col = GREEN
-        self.text(c, footer_msg, 18, 708, 8.6, footer_col, "Bold", width=312)
-        self.text(c, "PYQS ON GATETECH · RECALL → 5M BREAK → LECTURES", 18, 725, 6.8, MUTED)
+        self.text(c, footer_msg, 18, 734, 8.4, footer_col, "Bold", width=312)
+        pyq_m = self.coach.pyq_minutes() if hasattr(self, "coach") else 40
+        rec_m = self.coach.recall_minutes() if hasattr(self, "coach") else 10
+        brk_m = self.coach.break_minutes() if hasattr(self, "coach") else 5
+        self.text(c, f"{pyq_m}M PYQ → {brk_m}M BREAK → {rec_m}M RECALL → {brk_m}M BREAK → LECTURES", 18, 752, 6.5, MUTED)
         return False
 
     def click(self, area, event):
@@ -689,16 +971,22 @@ class Widget(Gtk.Window):
             if boot - self.last_boot - delta > 2 or delta > 8:
                 self.break_running = False
                 self.break_remaining = 0.0
+                self.break_overtime = 0.0
+                self.break_overtime_notified = False
                 self.set_message("Break ended after sleep/interruption.")
             else:
-                self.break_remaining = max(0.0, self.break_remaining - delta)
-                if self.break_remaining <= 0.01:
-                    self.break_running = False
-                    self.break_remaining = 0.0
-                    if hasattr(self, "coach"):
-                        self.coach.mark_break_done()
-                    self.set_message("5-min break complete! Ready for lectures.", ttl=15.0)
-                    self.notify("Break over — time for lectures", "5-minute break complete. Tap START NEXT for lectures.")
+                if self.break_remaining > 0.01:
+                    self.break_remaining = max(0.0, self.break_remaining - delta)
+                    if self.break_remaining <= 0.01:
+                        self.break_remaining = 0.0
+                        self.break_overtime = max(0.05, self.break_overtime)
+                        if not self.break_overtime_notified:
+                            self.break_overtime_notified = True
+                            if self.hud is not None:
+                                self.hud.dismissed_for_run = False
+                            self.set_message("Break over · click START NEXT when ready.", ttl=0)
+                else:
+                    self.break_overtime += delta
             self.update_hud()
         elif self.running:
             # Suspend, lock or scheduler stalls never create phantom study time.
@@ -711,10 +999,15 @@ class Widget(Gtk.Window):
                 if credited + 0.001 < delta or self.ledger.total(wall.date()) >= CAP:
                     self.pause("Four hours done. Close the books. Go live.", flush=False)
                     self.notify("Four-hour limit reached", "Study saved. You hit today's 4h cap. Rest.")
-                elif self.elapsed >= 50 * 60 and not self.break_notified:
+                elif self.task_target and self.elapsed >= self.task_target and not self.overtime_notified:
+                    # Calm, non-intrusive red indicator: keep counting overtime quietly without stealing focus.
+                    self.overtime_notified = True
+                    if self.hud is not None:
+                        self.hud.dismissed_for_run = False
+                    self.set_message("Time limit reached · finish & log when ready.", ttl=0)
+                elif not self.task_target and self.elapsed >= 50 * 60 and not self.break_notified:
                     self.break_notified = True
-                    self.set_message("50 minutes in. Pause, stand up, drink water.", ttl=15.0)
-                    self.notify("Take a breather", "50 focused minutes. Pause for water and a stretch.")
+                    self.set_message("50 minutes in. Stand up and drink water when ready.", ttl=15.0)
             self.update_hud()
         self.last_tick, self.last_boot, self.last_wall = mono, boot, wall
         self.area.queue_draw()
@@ -730,11 +1023,17 @@ class Widget(Gtk.Window):
             self.last_boot = self.boot_time()
             self.last_wall = self.ledger.now()
 
-    def start_break(self, minutes=BREAK_MINUTES):
+    def start_break(self, minutes=None, stage="recall_break"):
         if self.running:
             self.pause("Saved before break.")
+        self.finalize_paused()
+        if minutes is None:
+            minutes = self.coach.break_minutes() if hasattr(self, "coach") else BREAK_MINUTES
+        self.break_stage = stage or "recall_break"
         self.break_total = float(max(1, int(minutes)) * 60)
         self.break_remaining = self.break_total
+        self.break_overtime = 0.0
+        self.break_overtime_notified = False
         self.break_running = True
         self.last_tick = time.monotonic()
         self.last_boot = self.boot_time()
@@ -752,9 +1051,46 @@ class Widget(Gtk.Window):
         if self.break_running:
             self.break_running = False
             self.break_remaining = 0.0
+            self.break_overtime = 0.0
+            self.break_overtime_notified = False
         if hasattr(self, "coach"):
-            self.coach.mark_break_done()
-        self.set_message("Break done · Next up: Lectures.", ttl=8.0)
+            self.coach.mark_break_done(stage=self.break_stage)
+        nxt = "Recall" if self.break_stage == "pyq_break" else "Lectures"
+        self.set_message(f"Break done · Next up: {nxt}.", ttl=8.0)
+        self.update_hud()
+        if hasattr(self, "render_frame"):
+            self.render_frame()
+        else:
+            self.area.queue_draw()
+
+    def finish_break_and_next(self):
+        self.skip_break()
+        if hasattr(self, "coach"):
+            self.coach_next()
+
+    def skip_current_step(self):
+        if self.break_running:
+            self.skip_break()
+            return
+        if not hasattr(self, "coach"):
+            return
+        task = self.next_step()
+        if not task:
+            self.set_message("No active step to skip.", ttl=5.0)
+            return
+        kind = task.get("kind")
+        if kind == "pyq":
+            self.coach.mark_pyq_done(skipped=True)
+            self.set_message("Skipped PYQs for today · Restore anytime in PLAN.", ttl=8.0)
+        elif kind == "break":
+            self.coach.mark_break_done(stage=task.get("break_stage", "recall_break"))
+            self.set_message("Skipped break · Ready for next step.", ttl=6.0)
+        elif kind == "recall":
+            self.coach.mark_recall_done(skipped=True)
+            self.set_message("Skipped Recall for today · Restore anytime in PLAN.", ttl=8.0)
+        elif kind == "learn":
+            self.coach.skip_learn_topic(task["subject"], task["topic"])
+            self.set_message("Skipped topic for today.", ttl=6.0)
         self.update_hud()
         if hasattr(self, "render_frame"):
             self.render_frame()
@@ -767,7 +1103,7 @@ class Widget(Gtk.Window):
         if hasattr(self, "coach"):
             self.coach.mark_pyq_launched()
         if ok:
-            self.set_message("Opened gatetech.in PYQs · Next here: 15m recall.", ttl=10.0)
+            self.set_message("Opened gatetech.in PYQs in Brave.", ttl=8.0)
         else:
             self.set_message(f"Could not open Brave: {err}", ttl=10.0)
             self.notify("Could not open GateTech PYQs", err)
@@ -793,37 +1129,169 @@ class Widget(Gtk.Window):
         if hasattr(self, "render_frame"):
             self.render_frame()
 
-    def toggle(self):
+    def start_free_focus(self):
         if self.break_running:
             self.skip_break()
-            return
         if self.running:
-            self.pause("Session banked. Rate it now — 10 seconds.")
-            self.rate_after_stop()
-        elif self.ledger.begin(self.cfg["subject"], topic=self.cfg.get("topic", "")):
+            return
+        self.finalize_paused()
+        if self.ledger.begin(self.cfg["subject"], topic=self.cfg.get("topic", ""), activity="study"):
             self.task_target = None
             self.current_task = None
             self.running = True
             self.elapsed = 0.0
             self.break_notified = False
+            self.overtime_notified = False
             self.last_tick = time.monotonic()
             self.last_boot = self.boot_time()
             self.last_wall = self.ledger.now()
             if self.hud is not None:
                 self.hud.dismissed_for_run = False
-            self.set_message("One tab. One problem. Earn the next green square.", ttl=8.0)
+            self.set_message("Free focus started · earn the next green square.", ttl=8.0)
             self.update_hud()
             self.trigger_sync(force=True)
+            if hasattr(self, "render_frame"):
+                self.render_frame()
         else:
             self.set_message("Four hours is the ceiling. Tomorrow gets a fresh start.", ttl=10.0)
             self.notify("Daily limit reached", "Your four hours are saved. More work can wait until tomorrow.")
         self.area.queue_draw()
+
+    def hud_pause(self, message="Paused · click ▶ to resume same session."):
+        """Pause from HUD without closing out or creating a new session (resumable same day)."""
+        if not self.running:
+            return
+        self.flush()
+        sid = self.ledger.active
+        activity = (self.current_task.get("kind") if self.current_task else "study") or "study"
+        saved_elapsed = self.elapsed
+        self.running = False
+        self.ledger.pause()
+        if sid is not None and saved_elapsed > 0:
+            self.paused_session = {
+                "id": sid,
+                "day": str(self.ledger.now().date()),
+                "elapsed": saved_elapsed,
+                "subject": self.cfg.get("subject", ""),
+                "topic": self.cfg.get("topic", ""),
+                "activity": activity,
+                "task": self.current_task,
+                "target": self.task_target,
+                "overtime_notified": self.overtime_notified,
+                "break_notified": self.break_notified,
+            }
+            self.ledger.paused_id = sid
+        if self.hud is not None:
+            self.hud.dismissed_for_run = False
+        if message:
+            self.set_message(message, ttl=8.0)
+        self.update_hud()
+        self.trigger_sync(force=True)
+        if hasattr(self, "render_frame"):
+            self.render_frame()
+        else:
+            self.area.queue_draw()
+
+    def resume_paused(self):
+        """Resume the same-day paused session without creating a new DB session."""
+        if self.running or not self.has_paused_session():
+            return False
+        ps = self.paused_session
+        if not self.ledger.resume(ps["id"]):
+            self.finalize_paused()
+            self.set_message("Daily ceiling reached. Rest.", ttl=10.0)
+            if hasattr(self, "render_frame"):
+                self.render_frame()
+            return False
+        self.paused_session = None
+        self.running = True
+        self.elapsed = ps["elapsed"]
+        self.current_task = ps["task"]
+        self.task_target = ps["target"]
+        self.overtime_notified = ps.get("overtime_notified", False)
+        self.break_notified = ps.get("break_notified", False)
+        self.last_tick = time.monotonic()
+        self.last_boot = self.boot_time()
+        self.last_wall = self.ledger.now()
+        if self.hud is not None:
+            self.hud.dismissed_for_run = False
+        self.set_message("Resumed same session.", ttl=5.0)
+        self.update_hud()
+        self.trigger_sync(force=True)
+        if hasattr(self, "render_frame"):
+            self.render_frame()
+        else:
+            self.area.queue_draw()
+        return True
+
+    def finish_paused(self, open_rate=True):
+        """End a HUD-paused session and open the quick check-in/rating."""
+        if not self.has_paused_session():
+            return
+        self.paused_session = None
+        self.ledger.paused_id = None
+        self.elapsed = 0.0
+        self.current_task = None
+        self.task_target = None
+        self.overtime_notified = False
+        self.update_hud()
+        if hasattr(self, "render_frame"):
+            self.render_frame()
+        if open_rate:
+            self.rate_after_stop()
+
+    def hud_toggle(self):
+        """HUD inline button: pause/resume same session cleanly; finish & log when overtime."""
+        if self.is_break_overtime():
+            self.finish_break_and_next()
+            return
+        if self.break_running:
+            self.skip_break()
+            return
+        if self.is_overtime():
+            self.pause("Session saved. Quick check-in.")
+            self.rate_after_stop()
+            return
+        if self.running:
+            self.hud_pause()
+            return
+        if self.has_paused_session():
+            self.resume_paused()
+            return
+        self.toggle()
+
+    def toggle(self):
+        if self.is_break_overtime():
+            self.finish_break_and_next()
+            return
+        if self.break_running:
+            self.skip_break()
+            return
+        if self.running:
+            self.pause("Session saved. Quick check-in.")
+            self.rate_after_stop()
+            return
+        if self.has_paused_session():
+            self.resume_paused()
+            return
+        if hasattr(self, "coach"):
+            if self.coach.pending():
+                self.rate_session()
+                return
+            task = self.next_step()
+            if task:
+                self.start_coach_task(task)
+                return
+        self.start_free_focus()
 
     def pause(self, message=None, flush=True):
         if flush:
             self.flush()
         was_running = self.running
         self.running = False
+        self.overtime_notified = False
+        self.paused_session = None
+        self.ledger.paused_id = None
         self.ledger.pause()
         if self.elapsed < 30:
             self.elapsed = 0.0
@@ -899,6 +1367,8 @@ class Widget(Gtk.Window):
             return
         if self.running:
             self.pause("Subject changed. Start when you're ready.")
+        if self.has_paused_session() and subject != self.cfg.get("subject"):
+            self.finalize_paused()
         self.elapsed = 0.0
         topic = self.cfg.get("selected_topics", {}).get(subject, "")
         if topic not in self.cfg.get("topics", {}).get(subject, []):
@@ -919,6 +1389,8 @@ class Widget(Gtk.Window):
             return
         if self.running:
             self.pause("Subtopic changed. Start when you are ready.")
+        if self.has_paused_session() and topic != self.cfg.get("topic", ""):
+            self.finalize_paused()
         self.elapsed = 0.0
         selected = dict(self.cfg.get("selected_topics", {}))
         selected[subject] = topic
@@ -998,7 +1470,9 @@ class Widget(Gtk.Window):
     def context_menu(self, button=3, ts=0):
         menu = Gtk.Menu()
         items = [
-            ("Skip break" if self.break_running else ("Pause & save" if self.running else "Start focus"), self.toggle),
+            ("Start next (break over)" if self.is_break_overtime() else ("Skip break" if self.break_running else ("Finish & log" if self.is_overtime() else ("Pause & log" if self.running else "Start next step"))), self.toggle),
+            ("Skip current step today", self.skip_current_step),
+            ("Free focus (ignore daily flow)", self.start_free_focus),
             ("Open GateTech PYQs ↗", self.open_gatetech_pyqs),
             ("Rivals & Syllabus Diff (VS)", self.show_rivals),
             ("Hide heads-up timer" if (self.hud and self.hud.get_visible()) else "Show heads-up timer", self.toggle_hud),
@@ -1061,17 +1535,45 @@ class Widget(Gtk.Window):
             self.open_gatetech_pyqs()
             return
         if kind == "break":
-            self.start_break(task.get("minutes", BREAK_MINUTES))
+            self.start_break(task.get("minutes", self.coach.break_minutes()), stage=task.get("break_stage", "recall_break"))
             return
         if self.break_running:
             self.break_running = False
             self.break_remaining = 0.0
-            self.coach.mark_break_done()
+            self.break_overtime = 0.0
+            self.break_overtime_notified = False
+            self.coach.mark_break_done(stage=self.break_stage)
         if self.running:
             self.pause()
+        self.finalize_paused()
+        if kind == "pyq":
+            subject = self.cfg["subject"]
+            topic = self.cfg.get("topic", "")
+            if not self.coach.pyq_launched():
+                open_url_in_brave(self.cfg.get("pyq_url") or DEFAULT_PYQ_URL)
+                self.coach.mark_pyq_launched()
+            if not self.ledger.begin(subject, topic=topic, activity="pyq"):
+                self.set_message("Daily ceiling reached. Rest.", ttl=10.0)
+                return
+            self.running = True
+            self.elapsed = 0.0
+            self.break_notified = False
+            self.overtime_notified = False
+            self.task_target = task["minutes"] * 60
+            self.current_task = task
+            self.last_tick = time.monotonic()
+            self.last_boot = self.boot_time()
+            self.last_wall = self.ledger.now()
+            if self.hud is not None:
+                self.hud.dismissed_for_run = False
+            self.set_message(f"{task['minutes']}m PYQ started · calm red light at {task['minutes']}m.", ttl=8.0)
+            self.update_hud()
+            self.trigger_sync(force=True)
+            self.render_frame()
+            return
         subject, topic = task["subject"], task["topic"]
         topics = dict(self.cfg.get("topics", {}))
-        if topic not in topics.get(subject, []):
+        if topic and topic not in topics.get(subject, []):
             topics[subject] = list(topics.get(subject, [])) + [topic]
             self.ledger.save_settings(topics=topics)
         self.select_subject(subject)
@@ -1082,6 +1584,7 @@ class Widget(Gtk.Window):
         self.running = True
         self.elapsed = 0.0
         self.break_notified = False
+        self.overtime_notified = False
         self.task_target = task["minutes"] * 60
         self.current_task = task
         self.last_tick = time.monotonic()
@@ -1123,6 +1626,16 @@ class Widget(Gtk.Window):
         goal = Gtk.SpinButton.new_with_range(15, 240, 15)
         goal.set_value(min(240, self.cfg["goal_minutes"]))
         field("Daily target in minutes · 4 hours (240 min) is the hard cap", goal)
+        timers_row = Gtk.Box(spacing=10)
+        pyq_spin = Gtk.SpinButton.new_with_range(10, 120, 5)
+        pyq_spin.set_value(int(self.cfg.get("pyq_minutes", 40)))
+        brk_spin = Gtk.SpinButton.new_with_range(1, 30, 1)
+        brk_spin.set_value(int(self.cfg.get("break_minutes", 5)))
+        timers_row.pack_start(Gtk.Label(label="PYQ (min):"), False, False, 0)
+        timers_row.pack_start(pyq_spin, True, True, 0)
+        timers_row.pack_start(Gtk.Label(label="Break (min):"), False, False, 0)
+        timers_row.pack_start(brk_spin, True, True, 0)
+        field("Session timers · Recall auto-scales 10m → 15m with covered topics", timers_row)
         name_row = Gtk.Box(spacing=8)
         disp_name = Gtk.Entry(text=self.cfg.get("display_name") or "")
         disp_name.set_placeholder_text("Your display name")
@@ -1188,6 +1701,7 @@ class Widget(Gtk.Window):
                     goal_minutes=goal.get_value_as_int(), opacity=opacity.get_value(),
                     subjects=names, subject=selected, topic=selected_topic, pinned=False,
                     scale=scale.get_value(), pyq_url=pyq_url,
+                    pyq_minutes=pyq_spin.get_value_as_int(), break_minutes=brk_spin.get_value_as_int(),
                     auto_open_pyq=auto_pyq.get_active(), hud_enabled=hud_auto.get_active(),
                     display_name=dname, room_code=rcode, member_id=mid
                 )
@@ -1375,10 +1889,13 @@ class WallpaperBackend(Widget):
             "scale": scale, "pid": os.getpid(),
             "coach": self.coach_plan, "coverage": self.coach.snapshot(),
             "running": self.running, "break_running": self.break_running,
+            "overtime": self.is_overtime(), "alert": self.is_alert_active(),
             "hud_visible": bool(self.hud and self.hud.get_visible()),
             "runtime": {
                 "task": self.current_task, "target": self.task_target,
-                "elapsed": self.elapsed, "break_remaining": self.break_remaining
+                "elapsed": self.elapsed, "break_remaining": self.break_remaining,
+                "break_overtime": self.break_overtime, "break_elapsed": self.break_elapsed() if self.break_running else 0.0,
+                "break_total": self.break_total
             }
         }))
         temporary.replace(DATA / "widget-state.json")
@@ -1393,31 +1910,25 @@ class WallpaperBackend(Widget):
             self.last_coach_export = time.monotonic()
 
     def tick(self):
-        was_running = self.running
-        was_break = self.break_running
-        result = super().tick()
-        if self.running and self.task_target and self.elapsed >= self.task_target:
-            finished_kind = self.current_task.get("kind") if self.current_task else "study"
-            self.pause("Timebox saved. Rate now to move to the next step.")
-            if finished_kind == "recall":
-                self.notify("Recall timebox complete", "Rate your recall now, then take your 5-minute break.")
-            else:
-                self.notify("Timebox complete", "Your minutes are saved. Rate basics and solving.")
-            self.render_frame()
-            self.rate_after_stop()
+        try:
+            was_running = self.running
+            was_break = self.break_running
+            result = super().tick()
+            now_minute = self.ledger.now().strftime("%Y-%m-%d %H:%M")
+            msg_active = time.monotonic() < self.message_until
+            need_render = (
+                self.running or was_running
+                or self.break_running or was_break
+                or (self._had_transient_msg and not msg_active)
+                or (now_minute != self._last_render_minute)
+            )
+            if need_render:
+                self.render_frame()
+            self.trigger_sync(force=False)
             return result
-        now_minute = self.ledger.now().strftime("%Y-%m-%d %H:%M")
-        msg_active = time.monotonic() < self.message_until
-        need_render = (
-            self.running or was_running
-            or self.break_running or was_break
-            or (self._had_transient_msg and not msg_active)
-            or (now_minute != self._last_render_minute)
-        )
-        if need_render:
-            self.render_frame()
-        self.trigger_sync(force=False)
-        return result
+        except Exception as exc:
+            log_error("WallpaperBackend.tick", exc)
+            return True
 
     def command(self, *_):
         try:
@@ -1425,6 +1936,7 @@ class WallpaperBackend(Widget):
             op = data.get("op")
             actions = {
                 "toggle": self.toggle, "pause": self.pause, "compact": self.toggle_compact,
+                "skip_step": self.skip_current_step, "free_focus": self.start_free_focus,
                 "history": self.history, "settings": self.settings, "edit_topics": self.edit_topics,
                 "rate": self.rate_session, "coach_plan": self.show_coach_plan,
                 "covered": self.toggle_covered, "coach_next": self.coach_next,
@@ -1453,14 +1965,22 @@ class WallpaperBackend(Widget):
             self.update_hud()
         except (ValueError, KeyError, BlockingIOError):
             pass
+        except Exception as exc:
+            log_error("WallpaperBackend.command", exc)
         return True
 
     def quit(self, *args):
         self.break_running = False
-        self.pause()
-        self.render_frame()
+        try:
+            self.pause()
+            self.render_frame()
+        except Exception as exc:
+            log_error("WallpaperBackend.quit", exc)
         if hasattr(self, "socket"):
-            self.socket.close()
+            try:
+                self.socket.close()
+            except OSError:
+                pass
             self.socket_path.unlink(missing_ok=True)
         return super().quit(*args)
 
@@ -1490,12 +2010,20 @@ def print_status():
     rt = st.get("runtime", {})
     leaf, _ = split_topic(st.get("topic", ""))
     if st.get("break_running"):
-        print(f"BREAK {format_clock(rt.get('break_remaining', 0), countdown=True)} (not counted)")
+        bot = rt.get("break_overtime", 0)
+        bel = rt.get("break_elapsed", 0)
+        btot = int(rt.get("break_total", 300) // 60)
+        if bot > 0.01:
+            print(f"BREAK OVER {format_clock(bel)} / {btot}m (click to start next)")
+        else:
+            print(f"BREAK {format_clock(bel)} / {btot}m (not counted)")
     elif st.get("running"):
         target = rt.get("target")
         elapsed = rt.get("elapsed", 0)
-        clk = format_clock(max(0, target - elapsed), countdown=True) if target else format_clock(elapsed)
-        print(f"RUNNING {clk} · {st.get('subject')} › {leaf or 'General'}")
+        clk = format_clock(elapsed, countdown=False)
+        tgt = f" / {int(target//60)}m" if target else ""
+        tag = "OVERTIME" if (target and elapsed >= target) else "RUNNING"
+        print(f"{tag} {clk}{tgt} · {st.get('subject')} › {leaf or 'General'}")
     else:
         coach = st.get("coach", {})
         print(f"IDLE · {coach.get('studied', 0):.0f}/{coach.get('budget', 180)}m today · {coach.get('due_count', 0)} due · {st.get('subject')} › {leaf or 'General'}")
@@ -1566,6 +2094,27 @@ def main():
     except BlockingIOError:
         print("LOCK IN is already running. Use its tray icon or --hud / --toggle.")
         return
+    if hasattr(signal, "SIGHUP"):
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    crash_log = None
+    try:
+        log_path = DATA / "backend.log"
+        if log_path.exists() and log_path.stat().st_size > 512 * 1024:
+            log_path.write_text(log_path.read_text(encoding="utf-8", errors="ignore")[-128 * 1024:], encoding="utf-8")
+        crash_log = open(log_path, "a", encoding="utf-8")
+        faulthandler.enable(file=crash_log)
+    except OSError:
+        crash_log = None
+    prev_excepthook = sys.excepthook
+    def _excepthook(etype, value, tb):
+        log_error("Uncaught exception", value)
+        prev_excepthook(etype, value, tb)
+    sys.excepthook = _excepthook
+    prev_thread_hook = threading.excepthook
+    def _thread_excepthook(args):
+        log_error(f"Uncaught thread exception ({getattr(args.thread, 'name', 'thread')})", args.exc_value)
+        prev_thread_hook(args)
+    threading.excepthook = _thread_excepthook
     ok, _ = Gtk.init_check()
     if not ok:
         raise SystemExit("Cannot access the desktop display. Launch from your Cinnamon app menu.")
@@ -1586,11 +2135,13 @@ def main():
         if parameters.unpack()[0]:
             changed = False
             if widget.running:
-                widget.pause("Screen locked. Session saved; resume when you're back.")
+                widget.hud_pause("Screen locked · session paused. Click ▶ to resume.")
                 changed = True
             if widget.break_running:
                 widget.break_running = False
                 widget.break_remaining = 0.0
+                widget.break_overtime = 0.0
+                widget.break_overtime_notified = False
                 changed = True
             if changed:
                 widget.render_frame()

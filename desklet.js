@@ -17,6 +17,10 @@ class GateWallpaperDesklet extends Desklet.Desklet {
         this._state = null;
         this._lastMtime = null;
         this._pressed = false;
+        this._lastSpawnUs = 0;
+        this._retryTimer = 0;
+        this._removed = false;
+        this._healthTick = 0;
         this.setHeader('LOCK IN · GATE CS 2028');
         this.content.set_style('background: transparent; border: none; padding: 0; box-shadow: none;');
         this._canvas = new St.DrawingArea({width: 258, height: 555, reactive: true, track_hover: true});
@@ -66,7 +70,9 @@ class GateWallpaperDesklet extends Desklet.Desklet {
             this._tip.set_text(text);
             return Clutter.EVENT_PROPAGATE;
         });
-        this._menu.addAction('Start / pause & save', () => this._send({op: 'toggle'}));
+        this._menu.addAction('Start next / pause & log', () => this._send({op: 'toggle'}));
+        this._menu.addAction('Skip current step today', () => this._send({op: 'skip_step'}));
+        this._menu.addAction('Free focus (ignore daily flow)', () => this._send({op: 'free_focus'}));
         this._menu.addAction('Open GateTech PYQs ↗', () => this._send({op: 'pyq'}));
         this._menu.addAction('Rivals & Syllabus Diff (VS)', () => this._send({op: 'rivals'}));
         this._menu.addAction('Toggle Heads-Up Timer (HUD)', () => this._send({op: 'hud'}));
@@ -83,13 +89,8 @@ class GateWallpaperDesklet extends Desklet.Desklet {
         this._menu.addAction('Study log & export', () => this._send({op: 'history'}));
         this._menu.addAction('Widget settings', () => this._send({op: 'settings'}));
         this._menu.addAction('Edit topics for this subject', () => this._send({op: 'edit_topics'}));
-        try {
-            let child = Gio.Subprocess.new(['/usr/bin/python3', this._base + '/gate_widget.py'],
-                Gio.SubprocessFlags.STDOUT_SILENCE | Gio.SubprocessFlags.STDERR_SILENCE);
-            child.wait_async(null, (p, result) => {
-                try { p.wait_finish(result); } catch (e) { global.logError(e); }
-            });
-        } catch (e) { global.logError(e); }
+        this._menu.addAction('Restart widget backend', () => this._restartBackend());
+        this._ensureBackend(false);
         this._refresh();
         this._timer = Mainloop.timeout_add(700, () => { this._refresh(); return true; });
     }
@@ -141,12 +142,94 @@ class GateWallpaperDesklet extends Desklet.Desklet {
         this._choices.open(true);
     }
 
-    _send(message) {
+    _backendAlive() {
+        if (!this._state || !this._state.pid) return false;
+        let procDir = '/proc/' + this._state.pid;
+        if (!GLib.file_test(procDir, GLib.FileTest.EXISTS)) return false;
         try {
-            let socket = Gio.Socket.new(Gio.SocketFamily.UNIX, Gio.SocketType.DATAGRAM, Gio.SocketProtocol.DEFAULT);
+            let [ok, data] = GLib.file_get_contents(procDir + '/cmdline');
+            if (!ok || !data || data.length === 0) return false;
+            let copy = new Uint8Array(data.length);
+            for (let i = 0; i < data.length; i++) copy[i] = data[i] === 0 ? 32 : data[i];
+            return ByteArray.toString(copy).indexOf('gate_widget.py') !== -1;
+        } catch (e) {
+            return false;
+        }
+    }
+
+    _ensureBackend(force) {
+        if (this._removed) return false;
+        let now = GLib.get_monotonic_time();
+        if (!force && (now - this._lastSpawnUs) < 4000000) return false;
+        this._lastSpawnUs = now;
+        try {
+            let child = Gio.Subprocess.new(['/usr/bin/python3', this._base + '/gate_widget.py'],
+                Gio.SubprocessFlags.STDOUT_SILENCE | Gio.SubprocessFlags.STDERR_SILENCE);
+            child.wait_async(null, (p, result) => {
+                try { p.wait_finish(result); } catch (e) { global.logError(e); }
+            });
+            return true;
+        } catch (e) {
+            global.logError('LOCK IN spawn: ' + e);
+            return false;
+        }
+    }
+
+    _restartBackend() {
+        if (this._state && this._state.pid && this._backendAlive()) {
+            try {
+                let killer = Gio.Subprocess.new(['kill', '-TERM', String(this._state.pid)],
+                    Gio.SubprocessFlags.STDOUT_SILENCE | Gio.SubprocessFlags.STDERR_SILENCE);
+                killer.wait_async(null, (p, result) => {
+                    try { p.wait_finish(result); } catch (e) {}
+                });
+            } catch (e) { global.logError('LOCK IN kill: ' + e); }
+            Mainloop.timeout_add(600, () => {
+                if (!this._removed) this._ensureBackend(true);
+                return false;
+            });
+        } else {
+            this._ensureBackend(true);
+        }
+    }
+
+    _checkBackendHealth() {
+        this._healthTick = (this._healthTick + 1) % 7;
+        if (this._healthTick !== 0) return;
+        if (!this._state || !this._state.pid) return;
+        if (!this._backendAlive() && GLib.file_test(this._base + '/data/control.sock', GLib.FileTest.EXISTS)) {
+            global.logWarning('LOCK IN: backend PID ' + this._state.pid + ' gone with stale control.sock; restarting');
+            this._ensureBackend(false);
+        }
+    }
+
+    _send(message, allowRetry = true) {
+        let socket = null;
+        try {
+            socket = Gio.Socket.new(Gio.SocketFamily.UNIX, Gio.SocketType.DATAGRAM, Gio.SocketProtocol.DEFAULT);
             socket.send_to(Gio.UnixSocketAddress.new(this._base + '/data/control.sock'), ByteArray.fromString(JSON.stringify(message)), null);
-            socket.close();
-        } catch (e) { global.logError('LOCK IN: ' + e); }
+        } catch (e) {
+            global.logError('LOCK IN: ' + e);
+            if (allowRetry && !this._removed && message && message.op !== 'pause') {
+                this._ensureBackend(false);
+                if (this._retryTimer) {
+                    Mainloop.source_remove(this._retryTimer);
+                    this._retryTimer = 0;
+                }
+                this._retryTimer = Mainloop.timeout_add(900, () => {
+                    this._retryTimer = 0;
+                    if (!this._removed) {
+                        this._refresh();
+                        this._send(message, false);
+                    }
+                    return false;
+                });
+            }
+        } finally {
+            if (socket) {
+                try { socket.close(); } catch (e) {}
+            }
+        }
     }
 
     _refresh() {
@@ -154,7 +237,10 @@ class GateWallpaperDesklet extends Desklet.Desklet {
             let stateFile = Gio.File.new_for_path(this._base + '/data/widget-state.json');
             let info = stateFile.query_info('time::modified,time::modified-usec', Gio.FileQueryInfoFlags.NONE, null);
             let mtime = info.get_attribute_uint64('time::modified') + ':' + info.get_attribute_uint32('time::modified-usec');
-            if (this._lastMtime === mtime && this._state !== null) return;
+            if (this._lastMtime === mtime && this._state !== null) {
+                this._checkBackendHealth();
+                return;
+            }
             let [ok, data] = GLib.file_get_contents(this._base + '/data/widget-state.json');
             if (!ok) return;
             this._state = JSON.parse(ByteArray.toString(data));
@@ -163,6 +249,7 @@ class GateWallpaperDesklet extends Desklet.Desklet {
                 this._canvas.set_size(this._state.width, this._state.height);
             this._holder.set_size(this._state.width, this._state.height);
             this._canvas.queue_repaint();
+            this._checkBackendHealth();
         } catch (e) { /* Backend may still be starting. */ }
     }
 
@@ -182,9 +269,12 @@ class GateWallpaperDesklet extends Desklet.Desklet {
     }
 
     on_desklet_removed() {
-        this._send({op: 'pause'});
+        this._removed = true;
+        this._send({op: 'pause'}, false);
         if (this._timer) Mainloop.source_remove(this._timer);
         this._timer = 0;
+        if (this._retryTimer) Mainloop.source_remove(this._retryTimer);
+        this._retryTimer = 0;
         if (this._tip) this._tip.destroy();
         if (this._choices) this._choices.destroy();
     }

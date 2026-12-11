@@ -12,12 +12,13 @@ import time
 from datetime import date, timedelta
 from pathlib import Path
 
-KINDS={'pyq_launch':'GateTech PYQs','learn':'Learn','recall':'Recall basics','break':'Break','practice':'PYQ practice','topic_test':'Topic test','subject_test':'Subject test'}
+KINDS={'pyq':'GateTech PYQs','pyq_launch':'GateTech PYQs','learn':'Lectures','recall':'Recall basics','break':'Break','practice':'PYQ practice','topic_test':'Topic test','subject_test':'Subject test','study':'Focus'}
+DIFFICULTY_LABELS={'easy':'Easy','medium':'Medium','hard':'Hard','mixed':'Mixed','':'—'}
 RECALL_LABELS={-1:'—',0:'Forgot',1:'Cue',2:'Recalled'}
 SOLVE_LABELS={-1:'—',0:'Stuck',1:'Hints',2:'Alone',3:'Easy'}
 CAP_MINUTES=240
-PYQ_MINUTES=60
-RECALL_MINUTES=15
+PYQ_MINUTES=40
+RECALL_MINUTES=10
 BREAK_MINUTES=5
 REASONS={'none':'None','memory':'Forgot basics','application':'Applying it','novel':'New pattern','careless':'Careless / rushing','time':'Too slow'}
 ROOT=Path(__file__).resolve().parent
@@ -59,12 +60,21 @@ class Coach:
             with self.db:self.db.execute('ALTER TABLE coach_days ADD COLUMN pyq_launched INTEGER NOT NULL DEFAULT 0')
         if 'break_done' not in day_cols:
             with self.db:self.db.execute('ALTER TABLE coach_days ADD COLUMN break_done INTEGER NOT NULL DEFAULT 0')
+        for col in ('pyq_done','pyq_break_done','recall_done','recall_break_done'):
+            if col not in day_cols:
+                with self.db:self.db.execute(f'ALTER TABLE coach_days ADD COLUMN {col} INTEGER NOT NULL DEFAULT 0')
+        rating_cols={row[1] for row in self.db.execute('PRAGMA table_info(coach_ratings)')}
+        if 'difficulty' not in rating_cols:
+            with self.db:self.db.execute("ALTER TABLE coach_ratings ADD COLUMN difficulty TEXT NOT NULL DEFAULT ''")
+        if 'bookmarked' not in rating_cols:
+            with self.db:self.db.execute('ALTER TABLE coach_ratings ADD COLUMN bookmarked INTEGER NOT NULL DEFAULT 0')
         if self.meta('introduced_after_session') is None:
             current=self.db.execute('SELECT COALESCE(MAX(id),0) FROM sessions').fetchone()[0]
             self.set_meta('introduced_after_session',current)
         self.calendar=json.loads((ROOT/'coach_calendar.json').read_text()) if (ROOT/'coach_calendar.json').exists() else []
         self._snapshot=None;self._snapshot_at=0
         self._route_key=None;self._route_totals={}
+        self._catalog_sig=None
         self.sync_catalog()
 
     def meta(self,name,default=None):
@@ -75,12 +85,16 @@ class Coach:
         with self.db:self.db.execute('INSERT OR REPLACE INTO coach_meta VALUES (?,?)',(name,json.dumps(value)))
 
     def sync_catalog(self):
+        topics_map=self.ledger.settings.get('topics',{})
+        sig=tuple((s,tuple(ts)) for s,ts in sorted(topics_map.items()) if s!='Mixed PYQs / Mock Test')
+        if sig==self._catalog_sig:return
         with self.db:
-            for subject,topics in self.ledger.settings.get('topics',{}).items():
+            for subject,topics in topics_map.items():
                 if subject=='Mixed PYQs / Mock Test':continue
                 for topic in topics:
                     if topic.startswith('Whole subject /'):continue
                     self.db.execute('INSERT OR IGNORE INTO coach_units(subject,topic) VALUES (?,?)',(subject,topic))
+        self._catalog_sig=sig
 
     def units(self,subject=None):
         sql='SELECT * FROM coach_units'
@@ -174,27 +188,107 @@ class Coach:
         day=day or self.ledger.now().date()
         with self.db:self.db.execute('INSERT INTO coach_days(day,budget,closed) VALUES (?,0,1) ON CONFLICT(day) DO UPDATE SET closed=1',(str(day),))
 
-    def pyq_launched(self,day=None):
+    def _day_row(self,day=None):
         day=str(day or self.ledger.now().date())
-        row=self.db.execute('SELECT pyq_launched FROM coach_days WHERE day=?',(day,)).fetchone()
-        return bool(row and row[0])
+        row=self.db.execute('''SELECT pyq_launched,break_done,pyq_done,pyq_break_done,recall_done,recall_break_done
+            FROM coach_days WHERE day=?''',(day,)).fetchone()
+        if not row:
+            return {'pyq_launched':0,'break_done':0,'pyq_done':0,'pyq_break_done':0,'recall_done':0,'recall_break_done':0}
+        return {'pyq_launched':int(row[0] or 0),'break_done':int(row[1] or 0),'pyq_done':int(row[2] or 0),
+                'pyq_break_done':int(row[3] or 0),'recall_done':int(row[4] or 0),
+                'recall_break_done':int(row[5] or row[1] or 0)}
+
+    def _set_day_cols(self,day=None,**cols):
+        day=str(day or self.ledger.now().date())
+        allowed={'pyq_launched','break_done','pyq_done','pyq_break_done','recall_done','recall_break_done'}
+        clean={k:int(v) for k,v in cols.items() if k in allowed}
+        if not clean:return
+        with self.db:
+            self.db.execute('INSERT OR IGNORE INTO coach_days(day,budget,closed) VALUES (?,NULL,0)',(day,))
+            sets=','.join(f'{k}=?' for k in clean)
+            self.db.execute(f'UPDATE coach_days SET {sets} WHERE day=?',tuple(clean.values())+(day,))
+
+    def pyq_launched(self,day=None):
+        return bool(self._day_row(day)['pyq_launched'])
 
     def mark_pyq_launched(self,day=None,value=True):
-        day=str(day or self.ledger.now().date())
-        with self.db:
-            self.db.execute('''INSERT INTO coach_days(day,budget,closed,pyq_launched) VALUES (?,NULL,0,?)
-                ON CONFLICT(day) DO UPDATE SET pyq_launched=excluded.pyq_launched''',(day,int(bool(value))))
+        self._set_day_cols(day,pyq_launched=1 if value else 0)
 
-    def break_done(self,day=None):
-        day=str(day or self.ledger.now().date())
-        row=self.db.execute('SELECT break_done FROM coach_days WHERE day=?',(day,)).fetchone()
-        return bool(row and row[0])
+    def pyq_status(self,day=None):
+        return self._day_row(day)['pyq_done']
 
-    def mark_break_done(self,day=None,value=True):
-        day=str(day or self.ledger.now().date())
-        with self.db:
-            self.db.execute('''INSERT INTO coach_days(day,budget,closed,break_done) VALUES (?,NULL,0,?)
-                ON CONFLICT(day) DO UPDATE SET break_done=excluded.break_done''',(day,int(bool(value))))
+    def mark_pyq_done(self,day=None,skipped=False):
+        if skipped:
+            self._set_day_cols(day,pyq_done=2,pyq_break_done=2)
+        else:
+            self._set_day_cols(day,pyq_done=1,pyq_launched=1)
+
+    def recall_status(self,day=None):
+        return self._day_row(day)['recall_done']
+
+    def mark_recall_done(self,day=None,skipped=False):
+        if skipped:
+            self._set_day_cols(day,recall_done=2,recall_break_done=2,break_done=1)
+        else:
+            self._set_day_cols(day,recall_done=1)
+
+    def break_done(self,day=None,stage='recall_break'):
+        row=self._day_row(day)
+        if stage=='pyq_break':
+            return bool(row['pyq_break_done'])
+        return bool(row['recall_break_done'] or row['break_done'])
+
+    def mark_break_done(self,day=None,value=True,stage='recall_break'):
+        v=1 if value else 0
+        if stage=='pyq_break':
+            self._set_day_cols(day,pyq_break_done=v)
+        else:
+            self._set_day_cols(day,recall_break_done=v,break_done=v)
+
+    def restore_step(self,step,day=None):
+        if step=='pyq':
+            self._set_day_cols(day,pyq_done=0,pyq_break_done=0)
+        elif step=='pyq_break':
+            self._set_day_cols(day,pyq_break_done=0)
+        elif step=='recall':
+            self._set_day_cols(day,recall_done=0,recall_break_done=0,break_done=0)
+        elif step=='recall_break':
+            self._set_day_cols(day,recall_break_done=0,break_done=0)
+
+    def covered_root_count(self):
+        return sum(1 for u in self.units()
+                   if u['subject']!='Mixed PYQs / Mock Test'
+                   and ' / ' not in u['topic']
+                   and not u['topic'].startswith('Whole subject')
+                   and u['covered'])
+
+    def recall_minutes(self):
+        """Starts at 10m; automatically grows toward 15m as more syllabus topics are covered."""
+        covered=self.covered_root_count()
+        if covered>=10:return 15
+        if covered>=6:return 12
+        return 10
+
+    def pyq_minutes(self):
+        return max(10,min(120,int(self.ledger.settings.get('pyq_minutes',PYQ_MINUTES))))
+
+    def break_minutes(self):
+        return max(1,min(30,int(self.ledger.settings.get('break_minutes',BREAK_MINUTES))))
+
+    def pending_bookmarks(self):
+        return max(0,int(self.meta('pyq_bookmarks_pending',0) or 0))
+
+    def add_bookmarks(self,count):
+        count=max(0,int(count or 0))
+        if count:
+            self.set_meta('pyq_bookmarks_pending',self.pending_bookmarks()+count)
+        return self.pending_bookmarks()
+
+    def clear_bookmarks(self,delta=None):
+        cur=self.pending_bookmarks()
+        nxt=0 if delta is None else max(0,cur-max(0,int(delta)))
+        self.set_meta('pyq_bookmarks_pending',nxt)
+        return nxt
 
     def skipped_topics(self,day=None):
         day=str(day or self.ledger.now().date())
@@ -219,7 +313,8 @@ class Coach:
             LEFT JOIN coach_rating_sessions r ON r.session_id=s.id
             WHERE s.id>? AND r.session_id IS NULL AND s.seconds>=30
             AND substr(s.started,1,10)>=? ORDER BY s.id DESC''',(after,str(day-timedelta(days=1)))))
-        rows=[r for r in rows if r[0]!=self.ledger.active and r[2]]
+        paused_id=getattr(self.ledger,'paused_id',None)
+        rows=[r for r in rows if r[0] not in (self.ledger.active,paused_id) and (r[2] or r[3]=='pyq')]
         if not rows:return None
         _,subject,topic,activity,_=rows[0]
         group=[r for r in rows if r[1:4]==(subject,topic,activity)]
@@ -227,14 +322,18 @@ class Coach:
                 'seconds':sum(r[4] for r in group)}
 
     def rate(self,subject,topic,recall,application,reason='none',covered=None,attempted=None,correct=None,
-             session_ids=None,activity='study',day=None,source='user'):
-        if not topic:raise ValueError('Choose a topic.')
+             session_ids=None,activity='study',day=None,source='user',difficulty='',bookmarked=0):
+        is_pyq=(activity=='pyq')
+        if not is_pyq and not topic:raise ValueError('Choose a topic.')
         if recall not in (-1,0,1,2) or application not in (-1,0,1,2,3):raise ValueError('Rate basics and solving.')
         if reason not in REASONS:raise ValueError('Choose the main obstacle.')
         if reason=='memory':recall=0
         if (attempted is None)!=(correct is None):raise ValueError('Enter both counts, or leave both blank.')
         if attempted is not None and (attempted<1 or correct<0 or correct>attempted):raise ValueError('Correct must be between zero and attempted.')
-        if attempted is not None and application<0:raise ValueError('Rate solving if you entered a question count.')
+        if not is_pyq and attempted is not None and application<0:raise ValueError('Rate solving if you entered a question count.')
+        difficulty=(difficulty or '').strip().lower()
+        if difficulty not in DIFFICULTY_LABELS:difficulty=''
+        bookmarked=max(0,int(bookmarked or 0))
         day=day or self.ledger.now().date()
         session_ids=list(dict.fromkeys(session_ids or []))
         seconds=0
@@ -247,49 +346,57 @@ class Coach:
             seconds+=row[2]
         self.sync_catalog()
         self._snapshot=None
-        if not self.unit(subject,topic):
-            with self.db:self.db.execute('INSERT INTO coach_units(subject,topic) VALUES (?,?)',(subject,topic))
-        if covered is not None:self.cover(subject,topic,covered,day)
-        u=self.unit(subject,topic)
+        if topic:
+            if not self.unit(subject,topic):
+                with self.db:self.db.execute('INSERT INTO coach_units(subject,topic) VALUES (?,?)',(subject,topic))
+            if covered is not None:self.cover(subject,topic,covered,day)
+        u=self.unit(subject,topic) if topic else None
         # A low independently-correct score can only lower a subjective solving grade.
-        if attempted is not None:
+        if attempted is not None and application>=0:
             ratio=correct/attempted
-            application=min(application,0 if ratio<.5 else 1 if ratio<.8 else 2 if ratio<.95 else 3) if application>=0 else application
+            application=min(application,0 if ratio<.5 else 1 if ratio<.8 else 2 if ratio<.95 else 3)
         with self.db:
-            cur=self.db.execute('''INSERT INTO coach_ratings(created,day,subject,topic,activity,recall,application,reason,attempted,correct,seconds,source)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?)''',(self.ledger.now().isoformat(),str(day),subject,topic,activity,recall,application,reason,attempted,correct,seconds,source))
+            cur=self.db.execute('''INSERT INTO coach_ratings(created,day,subject,topic,activity,recall,application,reason,attempted,correct,seconds,source,difficulty,bookmarked)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',(self.ledger.now().isoformat(),str(day),subject,topic,activity,recall,application,reason,attempted,correct,seconds,source,difficulty,bookmarked))
             rid=cur.lastrowid
             for sid in session_ids:self.db.execute('INSERT INTO coach_rating_sessions VALUES (?,?)',(sid,rid))
-            updates={'last_reason':reason}
-            if recall>=0:
-                if recall==0:
-                    gap=1;passes=0
-                elif recall==1:
-                    gap=max(1,min(3,round(u['recall_gap']*.7)));passes=u['recall_passes']
-                elif u['last_recall']==str(day):
-                    gap=u['recall_gap'];passes=u['recall_passes']  # Same-day repetition is not spaced evidence.
-                else:
-                    elapsed=(day-date.fromisoformat(u['last_recall'])).days if u['last_recall'] else 1
-                    gap=min(60,max(3,round(min(max(u['recall_gap'],elapsed),u['recall_gap']*1.5)*2)))
-                    passes=u['recall_passes']+1
-                gap=min(gap,self.gap_cap(day,60))
-                updates.update(recall_due=str(day+timedelta(days=gap)),recall_gap=gap,last_recall=str(day),recall_passes=passes)
-            if application>=0:
-                if application<2:
-                    gap=1 if reason in ('application','memory') else 2;passes=0
-                elif u['last_practice']==str(day):gap=u['practice_gap'];passes=u['practice_passes']
-                else:
-                    elapsed=(day-date.fromisoformat(u['last_practice'])).days if u['last_practice'] else 1
-                    factor=2.4 if application==3 else 1.8
-                    gap=min(45,max(3,round(min(max(u['practice_gap'],elapsed),u['practice_gap']*1.5)*factor)))
-                    passes=u['practice_passes']+1
-                if reason in ('careless','time') and application>=2:gap=min(gap,3)
-                gap=min(gap,self.gap_cap(day,45))
-                updates.update(practice_due=str(day+timedelta(days=gap)),practice_gap=gap,last_practice=str(day),practice_passes=passes)
-                if activity=='topic_test':updates['last_topic_test']=str(day)
-            # Mere minutes and untested learning never increase these gaps.
-            sql=','.join(f'{column}=?' for column in updates)
-            self.db.execute('UPDATE coach_units SET '+sql+' WHERE subject=? AND topic=?',tuple(updates.values())+(subject,topic))
+            if u is not None:
+                updates={'last_reason':reason}
+                if recall>=0:
+                    if recall==0:
+                        gap=1;passes=0
+                    elif recall==1:
+                        gap=max(1,min(3,round(u['recall_gap']*.7)));passes=u['recall_passes']
+                    elif u['last_recall']==str(day):
+                        gap=u['recall_gap'];passes=u['recall_passes']  # Same-day repetition is not spaced evidence.
+                    else:
+                        elapsed=(day-date.fromisoformat(u['last_recall'])).days if u['last_recall'] else 1
+                        gap=min(60,max(3,round(min(max(u['recall_gap'],elapsed),u['recall_gap']*1.5)*2)))
+                        passes=u['recall_passes']+1
+                    gap=min(gap,self.gap_cap(day,60))
+                    updates.update(recall_due=str(day+timedelta(days=gap)),recall_gap=gap,last_recall=str(day),recall_passes=passes)
+                if application>=0:
+                    if application<2:
+                        gap=1 if reason in ('application','memory') else 2;passes=0
+                    elif u['last_practice']==str(day):gap=u['practice_gap'];passes=u['practice_passes']
+                    else:
+                        elapsed=(day-date.fromisoformat(u['last_practice'])).days if u['last_practice'] else 1
+                        factor=2.4 if application==3 else 1.8
+                        gap=min(45,max(3,round(min(max(u['practice_gap'],elapsed),u['practice_gap']*1.5)*factor)))
+                        passes=u['practice_passes']+1
+                    if reason in ('careless','time') and application>=2:gap=min(gap,3)
+                    gap=min(gap,self.gap_cap(day,45))
+                    updates.update(practice_due=str(day+timedelta(days=gap)),practice_gap=gap,last_practice=str(day),practice_passes=passes)
+                    if activity=='topic_test':updates['last_topic_test']=str(day)
+                # Mere minutes and untested learning never increase these gaps.
+                sql=','.join(f'{column}=?' for column in updates)
+                self.db.execute('UPDATE coach_units SET '+sql+' WHERE subject=? AND topic=?',tuple(updates.values())+(subject,topic))
+        if activity=='pyq':
+            self.mark_pyq_done(day,skipped=False)
+            if bookmarked:
+                self.add_bookmarks(bookmarked)
+        elif activity=='recall':
+            self.mark_recall_done(day,skipped=False)
         return rid
 
     def task(self,subject,topic,kind,minutes,why,steps):
@@ -463,49 +570,83 @@ class Coach:
         return None
 
     def plan(self,day=None):
-        """Daily ritual: GateTech PYQs launch (untracked) -> 15m Recall -> 5m Break (timer, not study) -> Lectures."""
+        """Daily ritual: 40m PYQ -> 5m Break -> Adaptive 10-15m Recall -> 5m Break -> Lectures."""
         day=day or self.ledger.now().date();self.sync_catalog()
         budget=self.budget(day)
         studied=self.ledger.total(day)/60
         remaining=max(0,min(CAP_MINUTES-studied,budget-studied))
         pending=self.pending(day)
         overdue=self.overdue_units(day)
-        pyq_done=self.pyq_launched(day)
-        brk_done=self.break_done(day)
+        drow=self._day_row(day)
+        done={(s,t,a) for s,t,a in self.db.execute('SELECT subject,topic,activity FROM coach_ratings WHERE day=?',(str(day),))}
+        pyq_state=drow['pyq_done'] or (1 if any(a=='pyq' for _,_,a in done) else 0)
+        pyq_brk_done=bool(drow['pyq_break_done'])
+        recall_state=drow['recall_done'] or (1 if any(a=='recall' for _,_,a in done) else 0)
+        recall_brk_done=bool(drow['recall_break_done'] or drow['break_done'])
+        pyq_min=self.pyq_minutes()
+        rec_min=self.recall_minutes()
+        brk_min=self.break_minutes()
+        covered_cnt=self.covered_root_count()
+        bookmarks=self.pending_bookmarks()
+        history_steps=[]
+        if pyq_state:
+            history_steps.append({'step':'pyq','label':f'{pyq_min}m GateTech PYQs','state':'skipped' if pyq_state==2 else 'done'})
+        if pyq_brk_done and pyq_state==1:
+            history_steps.append({'step':'pyq_break','label':f'{brk_min}m Break (after PYQ)','state':'done'})
+        if recall_state:
+            history_steps.append({'step':'recall','label':f'{rec_min}m Recall basics','state':'skipped' if recall_state==2 else 'done'})
+        if recall_brk_done and recall_state==1:
+            history_steps.append({'step':'recall_break','label':f'{brk_min}m Break (after Recall)','state':'done'})
         result={'date':str(day),'budget':budget,'studied':round(studied,1),'remaining':int(remaining),
                 'pending':pending,'tasks':[],'off':budget==0,'due_count':len(overdue),
                 'overdue':[{'subject':u['subject'],'topic':u['topic'],'due':u['due'],'reason':u['last_reason']} for u in overdue[:6]],
-                'pyq_launched':pyq_done,'break_done':brk_done,'block':self.block_progress(day),'recovery':False}
-        if remaining<10:return result
-        done={(s,t,a) for s,t,a in self.db.execute('SELECT subject,topic,activity FROM coach_ratings WHERE day=?',(str(day),))}
+                'pyq_launched':bool(drow['pyq_launched']),'pyq_state':pyq_state,'recall_state':recall_state,
+                'pyq_break_done':pyq_brk_done,'break_done':recall_brk_done,
+                'pyq_minutes':pyq_min,'recall_minutes':rec_min,'break_minutes':brk_min,
+                'covered_roots':covered_cnt,'bookmarks':bookmarks,'completed_steps':history_steps,
+                'block':self.block_progress(day),'recovery':False}
+        if remaining<5:return result
         last=self.db.execute('SELECT MAX(day) FROM coach_ratings').fetchone()[0]
         result['recovery']=bool(last and (day-date.fromisoformat(last)).days>=7)
         tasks=[];left=int(remaining)
-        # 0 · Start of day: launch gatetech.in/gate/pyq (tracked on GateTech, 0 min in widget ledger).
-        if not pyq_done:
-            tasks.append({'id':'gatetech-pyq','kind':'pyq_launch','label':'GateTech PYQs','minutes':0,
-                'subject':'','topic':'','display':'Open gatetech.in PYQs','counts_as_study':False,'startable':True,
-                'why':'PYQs are tracked on gatetech.in; widget timer stays off for PYQs.',
-                'steps':'Opens gatetech.in/gate/pyq in Brave. Come back here for Recall → 5m Break → Lectures.'})
-        # 1 · Always start timed widget work with 15-min Recall (yesterday's subject or global overdue debt).
-        recall_done_today=any(a=='recall' for _,_,a in done)
-        if left>=10 and not recall_done_today:
+        cur_subj=self.ledger.settings.get('subject','')
+        cur_topic=self.ledger.settings.get('topic','')
+        # 1 · Timed GateTech PYQs (counts toward daily study; skippable for today).
+        if not pyq_state and left>=10:
+            pm=min(pyq_min,left)
+            bm_note=f' · {bookmarks} bookmarked to revisit' if bookmarks else ''
+            tasks.append({'id':'gatetech-pyq','kind':'pyq','step':'pyq','label':'GateTech PYQs','minutes':pm,
+                'subject':cur_subj,'topic':cur_topic,'display':f'{pm}m GateTech PYQs','counts_as_study':True,
+                'startable':True,'skippable':True,
+                'why':f'Timed {pm}m PYQ block on gatetech.in{bm_note}.',
+                'steps':'Opens gatetech.in/gate/pyq in Brave. Calm red light when time is up; log difficulty & bookmarks when ready.'})
+            left-=pm
+        # 2 · 5-min Break after PYQs (only shown if PYQs were not skipped and break not yet taken).
+        if pyq_state!=2 and not pyq_brk_done and left>=5:
+            tasks.append({'id':'ritual-break-pyq','kind':'break','step':'pyq_break','break_stage':'pyq_break',
+                'label':'Break','minutes':brk_min,'subject':'','topic':'','display':f'{brk_min}-min break (after PYQ)',
+                'why':'Quick reset after PYQs before switching to closed-book recall.',
+                'steps':'Stand up, drink water, no scrolling. Timer only; 0 min added to ledger.',
+                'counts_as_study':False,'startable':True,'skippable':True})
+        # 3 · Adaptive Recall (10m -> 15m as more topics are covered; skippable; vanishes once done/skipped).
+        has_recall = False
+        if not recall_state and left>=5:
             picked=self.pick_recall(day,done)
             if picked:
                 rsubj,rtopic,rwhy=picked
-                minutes=min(RECALL_MINUTES,left)
+                minutes=min(rec_min,left)
                 task=self.task(rsubj,rtopic,'recall',minutes,rwhy,
                     'Closed-book recall of rules & key steps, then one fresh check. Rate what actually happened.')
-                task['counts_as_study']=True;task['startable']=True
-                tasks.append(task);left-=minutes
-        # 2 · Real 5-minute break countdown (never counted in study ledger).
-        if not brk_done and left>=10:
-            tasks.append({'id':'ritual-break','kind':'break','label':'Break','minutes':BREAK_MINUTES,
-                'subject':'','topic':'','display':'5-min break · timer only',
+                task['counts_as_study']=True;task['startable']=True;task['skippable']=True;task['step']='recall'
+                tasks.append(task);left-=minutes;has_recall=True
+        # 4 · 5-min Break after Recall (only shown if Recall exists or was completed, and break not yet taken).
+        if (has_recall or recall_state==1) and not recall_brk_done and left>=5:
+            tasks.append({'id':'ritual-break-recall','kind':'break','step':'recall_break','break_stage':'recall_break',
+                'label':'Break','minutes':brk_min,'subject':'','topic':'','display':f'{brk_min}-min break (after Recall)',
                 'why':'Five minutes away from notes before starting lectures.',
-                'steps':'Stand up, drink water, no scrolling. Countdown runs on HUD; 0 min added to ledger.',
-                'counts_as_study':False,'startable':True})
-        # 3 · Lectures take the rest of the daily budget (capped at 120m per block).
+                'steps':'Stand up, drink water, no scrolling. Timer only; 0 min added to ledger.',
+                'counts_as_study':False,'startable':True,'skippable':True})
+        # 5 · Lectures take the rest of the daily budget (capped at 120m per block).
         learning=self.next_learning(day,skip=self.skipped_topics(day))
         if learning and left>=10:
             spent=self.snapshot().get(key(learning['subject'],learning['topic']),{}).get('minutes',0)
@@ -513,9 +654,9 @@ class Coach:
                 learning['why']=f'{spent:.0f} minutes are already logged here; check the unfinished part before more lectures.'
                 learning['steps']='Use your paper notes to identify the unfinished part; try fresh questions, then tick Covered only if it is actually complete.'
             learning['minutes']=min(left,120)
-            learning['counts_as_study']=True;learning['startable']=True
+            learning['counts_as_study']=True;learning['startable']=True;learning['skippable']=False;learning['step']='learn'
             tasks.append(learning)
-        result['tasks']=tasks[:4]
+        result['tasks']=tasks[:5]
         return result
 
     def diagnostics(self):
@@ -572,21 +713,28 @@ class Coach:
         elif not plan['tasks']:lines+=['No more required tasks. Stop here, or choose a topic yourself.']
         else:
             for index,task in enumerate(plan['tasks'],1):
-                if task.get('kind')=='pyq_launch':
-                    lines.append(f'{index}. **GateTech PYQs** — open `gatetech.in/gate/pyq` (tracked on GateTech, not timed here)')
+                if task.get('kind')=='pyq':
+                    lines.append(f'{index}. **{task["minutes"]} min · GateTech PYQs** — timed on `gatetech.in/gate/pyq`')
                 elif task.get('kind')=='break':
                     lines.append(f'{index}. **{task["minutes"]} min · Break** — countdown on HUD, not study time')
                 else:
                     lines.append(f'{index}. **{task["minutes"]} min · {task["label"]}** — {task["subject"]} → {task["topic"]}')
+        if plan.get('bookmarks'):
+            lines+=['',f'**Bookmarked PYQs on GateTech:** {plan["bookmarks"]} waiting for review']
         if plan['pending']:lines+=['','**Rate the last session in the widget.**']
         lines+=['','Start / Rate / Covered / HUD / available time: use the wallpaper widget. Errors stay in your paper notes.']
-        ratings=list(self.db.execute('SELECT subject,topic,activity,recall,application,seconds FROM coach_ratings WHERE day=? ORDER BY id',(plan['date'],)))
+        ratings=list(self.db.execute('SELECT subject,topic,activity,recall,application,seconds,difficulty,bookmarked FROM coach_ratings WHERE day=? ORDER BY id',(plan['date'],)))
         if ratings:
             lines+=['','**Logged**']
-            for subject,topic,activity,r,a,seconds in ratings:
-                basics={-1:'not tested',0:'forgot',1:'needed cue',2:'recalled'}[r]
-                solving={-1:'not tried',0:'stuck',1:'hints',2:'independent',3:'easy'}[a]
-                lines.append(f'- {topic} · {seconds/60:.0f} tracked min · basics {basics}; solving {solving}')
+            for subject,topic,activity,r,a,seconds,diff,bm in ratings:
+                if activity=='pyq':
+                    dl=DIFFICULTY_LABELS.get(diff,'—')
+                    btxt=f' · {bm} bookmarked' if bm else ''
+                    lines.append(f'- PYQs ({topic or subject}) · {seconds/60:.0f} min · difficulty {dl}{btxt}')
+                else:
+                    basics={-1:'not tested',0:'forgot',1:'needed cue',2:'recalled'}[r]
+                    solving={-1:'not tried',0:'stuck',1:'hints',2:'independent',3:'easy'}[a]
+                    lines.append(f'- {topic or subject} · {seconds/60:.0f} tracked min · basics {basics}; solving {solving}')
         text='\n'.join(lines)+'\n'
         write_changed(vault/'Daily'/f'{plan["date"]}.md',text)
         write_changed(vault/'Dashboard.md',text.replace('# '+plan['date'],'# Today · '+plan['date'],1))
