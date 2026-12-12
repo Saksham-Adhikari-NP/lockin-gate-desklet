@@ -354,8 +354,14 @@ def show_plan(host):
 
         if plan.get('block'):
             blk = plan['block']
-            parts = '  ·  '.join(f'{it["subject"]}: {it["logged"]}/{it["target"]}h' for it in blk['items'])
-            bframe = Gtk.Frame(label=f'Block {blk["id"]} ({blk["start"]} → {blk["end"]})')
+            def fmt_blk(it):
+                dl = ''
+                if it.get('deadline'):
+                    d_left = it.get('days_left', 0)
+                    dl = f' [due {it["deadline"][5:]} · {d_left}d]'
+                return f'{it["subject"]}: {it["logged"]}/{it["target"]}h{dl}'
+            parts = '  ·  '.join(fmt_blk(it) for it in blk['items'])
+            bframe = Gtk.Frame(label=f'Block {blk["id"]} ({blk["start"]} → {blk["end"]}) · synced with Obsidian Schedule.md')
             bl = label(parts)
             bl.set_margin_start(10)
             bl.set_margin_end(10)
@@ -505,7 +511,7 @@ def show_plan(host):
         elif response == 120:
             host.open_gatetech_pyqs()
         elif 200 <= response < 200 + len(plan['tasks']):
-            host.start_coach_task(plan['tasks'][response - 200])
+            host.start_coach_task(plan['tasks'][response - 200], follow_task_topic=True)
         elif 300 <= response < 300 + len(overdue):
             item = overdue[response - 300]
             task = host.coach.task(
@@ -516,7 +522,7 @@ def show_plan(host):
             task['counts_as_study'] = True
             task['startable'] = True
             task['step'] = 'recall'
-            host.start_coach_task(task)
+            host.start_coach_task(task, follow_task_topic=True)
         host.render_frame()
         return
 

@@ -160,6 +160,7 @@ class Widget(Gtk.Window):
         self.running = False
         self.elapsed = 0.0
         self.paused_session = None
+        self.manual_topic_override = False
         self.break_running = False
         self.break_remaining = 0.0
         self.break_overtime = 0.0
@@ -268,6 +269,30 @@ class Widget(Gtk.Window):
             return None
         plan = getattr(self, "coach_plan", None) or self.coach.plan()
         return next((t for t in plan.get("tasks", []) if t.get("startable", True)), None)
+
+    def effective_learn_target(self, task):
+        """Return (subject, topic, is_manual) honoring the user's dropdown pick on Lectures."""
+        if not task or task.get("kind") != "learn":
+            return (task.get("subject", "") if task else "", task.get("topic", "") if task else "", False)
+        if self.manual_topic_override and self.cfg.get("subject"):
+            u_subj = self.cfg["subject"]
+            u_topic = self.cfg.get("topic", "")
+            if (u_subj, u_topic) != (task.get("subject"), task.get("topic")):
+                return u_subj, u_topic, True
+        return task.get("subject", ""), task.get("topic", ""), False
+
+    def use_scheduled_topic(self):
+        self.manual_topic_override = False
+        task = self.next_step()
+        if task and task.get("subject"):
+            self.select_subject(task["subject"], user=False)
+            if task.get("topic"):
+                self.select_topic(task["topic"], user=False)
+        self.set_message("Returned to Obsidian scheduled topic.", ttl=5.0)
+        if hasattr(self, "render_frame"):
+            self.render_frame()
+        else:
+            self.area.queue_draw()
 
     def _update_tray_tooltip(self):
         if not hasattr(self, "tray"):
@@ -545,9 +570,17 @@ class Widget(Gtk.Window):
                 strip_col = GREEN
                 strip_btn = ("SKIP ⏭", self.skip_current_step, None, "Skip Recall for today (vanishes until restored in PLAN)")
             else:
-                strip_txt = f"NEXT · Lectures · {split_topic(next_task['topic'])[0]}"
-                strip_col = GREEN
-                strip_btn = ("PLAN", self.show_coach_plan, None, "Open today's plan, skips & overdue reviews")
+                l_subj, l_topic, is_man = self.effective_learn_target(next_task)
+                shown_t = split_topic(l_topic)[0] or short_subject(l_subj)
+                if is_man:
+                    strip_txt = f"YOUR PICK · Lecture · {shown_t}"
+                    strip_col = GREEN
+                    strip_btn = ("↺ PLAN", self.use_scheduled_topic, None, f"Switch back to scheduled: {next_task['topic']}")
+                else:
+                    dl_tag = f" · {next_task['days_to_deadline']}d" if next_task.get("days_to_deadline") is not None else ""
+                    strip_txt = f"NEXT · Lecture · {shown_t}{dl_tag}"
+                    strip_col = GREEN
+                    strip_btn = ("PLAN", self.show_coach_plan, None, "Open today's plan, deadlines & overdue reviews")
         else:
             strip_txt = "Daily flow done · Free focus available"
             strip_col = MUTED
@@ -587,8 +620,9 @@ class Widget(Gtk.Window):
                 p_lbl, p_acc = f"▶  RECALL · {next_task['minutes']}M", GREEN
                 p_hint = f"Starts {next_task['minutes']}m Recall on {next_task['topic']}"
             else:
+                l_subj, l_topic, _ = self.effective_learn_target(next_task)
                 p_lbl, p_acc = "▶  START LECTURE", GREEN
-                p_hint = f"Starts Lecture block on {next_task['topic']}"
+                p_hint = f"Starts Lecture block on {l_topic or l_subj}"
             self.button(c, p_lbl, 20, 248, 205, 32, self.toggle, True, hint=p_hint, accent=p_acc)
         else:
             self.button(c, "▶  START FOCUS", 20, 248, 205, 32, self.toggle, True,
@@ -688,9 +722,16 @@ class Widget(Gtk.Window):
                     primary_lbl = f"▶ {task['minutes']}M RECALL"
                     primary_accent = GREEN
                 else:
-                    title = f"NEXT · {task['minutes']} MIN · LECTURES"
-                    name = task["topic"]
-                    subtitle = f"{short_subject(task['subject'])} · {task['steps']}"
+                    l_subj, l_topic, is_man = self.effective_learn_target(task)
+                    if is_man:
+                        title = f"YOUR PICK · {task['minutes']} MIN · LECTURE"
+                        name = l_topic or l_subj
+                        subtitle = f"{short_subject(l_subj)} · Plan next: {task['topic']}"
+                    else:
+                        dl_s = f" · DUE {date.fromisoformat(task['deadline']).strftime('%d %b').upper()}" if task.get("deadline") else ""
+                        title = f"NEXT · {task['minutes']} MIN · LECTURE{dl_s}"
+                        name = task["topic"]
+                        subtitle = f"{short_subject(task['subject'])} · {task['why']}"
                     primary_lbl = "▶ LECTURE"
                     primary_accent = GREEN
             else:
@@ -1362,17 +1403,27 @@ class Widget(Gtk.Window):
         menu.show_all()
         menu.popup_at_pointer(None)
 
-    def select_subject(self, subject):
+    def select_subject(self, subject, user=True):
         if subject not in self.cfg["subjects"]:
             return
         if self.running:
             self.pause("Subject changed. Start when you're ready.")
         if self.has_paused_session() and subject != self.cfg.get("subject"):
             self.finalize_paused()
+        if user:
+            self.manual_topic_override = True
         self.elapsed = 0.0
         topic = self.cfg.get("selected_topics", {}).get(subject, "")
-        if topic not in self.cfg.get("topics", {}).get(subject, []):
+        avail_topics = self.cfg.get("topics", {}).get(subject, [])
+        if topic not in avail_topics:
             topic = ""
+        if not topic and user and hasattr(self, "coach") and subject != "Mixed PYQs / Mock Test":
+            roots = self.coach.roots(subject)
+            topic = next((t for t in roots if not self.coach.covered(subject, t)), roots[0] if roots else "")
+            if topic:
+                selected = dict(self.cfg.get("selected_topics", {}))
+                selected[subject] = topic
+                self.ledger.save_settings(selected_topics=selected)
         self.ledger.save_settings(subject=subject, topic=topic)
         if self.chart_subject:
             self.chart_subject = subject
@@ -1383,7 +1434,7 @@ class Widget(Gtk.Window):
     def topic_menu(self):
         self.edit_topics()
 
-    def select_topic(self, topic):
+    def select_topic(self, topic, user=True):
         subject = self.cfg["subject"]
         if topic and topic not in self.cfg.get("topics", {}).get(subject, []):
             return
@@ -1391,6 +1442,8 @@ class Widget(Gtk.Window):
             self.pause("Subtopic changed. Start when you are ready.")
         if self.has_paused_session() and topic != self.cfg.get("topic", ""):
             self.finalize_paused()
+        if user:
+            self.manual_topic_override = True
         self.elapsed = 0.0
         selected = dict(self.cfg.get("selected_topics", {}))
         selected[subject] = topic
@@ -1527,7 +1580,7 @@ class Widget(Gtk.Window):
         else:
             self.show_coach_plan()
 
-    def start_coach_task(self, task):
+    def start_coach_task(self, task, follow_task_topic=False):
         if not task or not task.get("startable", True):
             return
         kind = task.get("kind")
@@ -1571,13 +1624,23 @@ class Widget(Gtk.Window):
             self.trigger_sync(force=True)
             self.render_frame()
             return
-        subject, topic = task["subject"], task["topic"]
-        topics = dict(self.cfg.get("topics", {}))
-        if topic and topic not in topics.get(subject, []):
-            topics[subject] = list(topics.get(subject, [])) + [topic]
-            self.ledger.save_settings(topics=topics)
-        self.select_subject(subject)
-        self.select_topic(topic)
+        if follow_task_topic:
+            self.manual_topic_override = False
+        if kind == "learn" and not follow_task_topic and self.manual_topic_override and self.cfg.get("subject"):
+            subject = self.cfg["subject"]
+            topic = self.cfg.get("topic", "")
+            active_task = dict(task)
+            active_task["subject"] = subject
+            active_task["topic"] = topic
+        else:
+            subject, topic = task["subject"], task["topic"]
+            active_task = task
+            topics = dict(self.cfg.get("topics", {}))
+            if topic and topic not in topics.get(subject, []):
+                topics[subject] = list(topics.get(subject, [])) + [topic]
+                self.ledger.save_settings(topics=topics)
+            self.select_subject(subject, user=False)
+            self.select_topic(topic, user=False)
         if not self.ledger.begin(subject, topic=topic, activity=kind):
             self.set_message("Daily ceiling reached. Rest.", ttl=10.0)
             return
@@ -1585,14 +1648,14 @@ class Widget(Gtk.Window):
         self.elapsed = 0.0
         self.break_notified = False
         self.overtime_notified = False
-        self.task_target = task["minutes"] * 60
-        self.current_task = task
+        self.task_target = active_task["minutes"] * 60
+        self.current_task = active_task
         self.last_tick = time.monotonic()
         self.last_boot = self.boot_time()
         self.last_wall = self.ledger.now()
         if self.hud is not None:
             self.hud.dismissed_for_run = False
-        self.set_message(task["steps"], ttl=8.0)
+        self.set_message(active_task["steps"], ttl=8.0)
         self.update_hud()
         self.trigger_sync(force=True)
         self.render_frame()

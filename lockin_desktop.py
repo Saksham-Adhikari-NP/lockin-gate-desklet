@@ -320,6 +320,7 @@ class LockInDesktop:
         self.running = False
         self.elapsed = 0.0
         self.paused_session = None
+        self.manual_topic_override = False
         self.task_target = None
         self.current_task = None
         self.break_running = False
@@ -426,6 +427,23 @@ class LockInDesktop:
     def next_step(self):
         plan = self.coach.plan()
         return next((t for t in plan.get("tasks", []) if t.get("startable", True)), None)
+
+    def effective_learn_target(self, task):
+        if not task or task.get("kind") != "learn":
+            return (task.get("subject", "") if task else "", task.get("topic", "") if task else "", False)
+        if self.manual_topic_override and self.cfg.get("subject"):
+            us, ut = self.cfg["subject"], self.cfg.get("topic", "")
+            if (us, ut) != (task.get("subject"), task.get("topic")):
+                return us, ut, True
+        return task.get("subject", ""), task.get("topic", ""), False
+
+    def use_scheduled_topic(self):
+        self.manual_topic_override = False
+        task = self.next_step()
+        if task and task.get("subject"):
+            self._select_subject_topic(task["subject"], task.get("topic", ""), user=False)
+        self.set_message("Returned to scheduled topic.")
+        self.render()
 
     def get_rivals(self):
         if not self.cfg.get("room_code"):
@@ -606,7 +624,13 @@ class LockInDesktop:
             elif nk == "recall":
                 st_txt, st_col, sb_lbl, sb_act, sb_acc = f"NEXT · {task['minutes']}m Recall · {split_topic(task['topic'])[0]}", GREEN, "SKIP ⏭", self.skip_current_step, None
             else:
-                st_txt, st_col, sb_lbl, sb_act, sb_acc = f"NEXT · Lecture · {split_topic(task['topic'])[0]}", GREEN, "PLAN", self.show_plan, None
+                ls, lt, is_man = self.effective_learn_target(task)
+                st_name = split_topic(lt)[0] or short_subj(ls)
+                if is_man:
+                    st_txt, st_col, sb_lbl, sb_act, sb_acc = f"YOUR PICK · Lecture · {st_name}", GREEN, "↺ PLAN", self.use_scheduled_topic, None
+                else:
+                    dl_tag = f" · {task['days_to_deadline']}d" if task.get("days_to_deadline") is not None else ""
+                    st_txt, st_col, sb_lbl, sb_act, sb_acc = f"NEXT · Lecture · {st_name}{dl_tag}", GREEN, "PLAN", self.show_plan, None
         else:
             st_txt, st_col, sb_lbl, sb_act, sb_acc = "Daily flow done · Free focus ready", MUTED, "PLAN", self.show_plan, None
         c.create_text(20, 241, text=st_txt[:34], anchor="w", fill=st_col, font=("TkDefaultFont", 7.5, "bold"))
@@ -707,7 +731,16 @@ class LockInDesktop:
                 r_title, r_name, r_sub = f"NEXT · {task['minutes']} MIN · RECALL", task["topic"], f"{short_subj(task['subject'])} · {task['why']}"
                 p_lbl, p_acc = f"▶ {task['minutes']}M RECALL", GREEN
             else:
-                r_title, r_name, r_sub = f"NEXT · {task['minutes']} MIN · LECTURE", task["topic"], f"{short_subj(task['subject'])} · {task['steps']}"
+                ls, lt, is_man = self.effective_learn_target(task)
+                if is_man:
+                    r_title = f"YOUR PICK · {task['minutes']} MIN · LECTURE"
+                    r_name = lt or ls
+                    r_sub = f"{short_subj(ls)} · Plan next: {task['topic']}"
+                else:
+                    dl_s = f" · DUE {date.fromisoformat(task['deadline']).strftime('%d %b').upper()}" if task.get("deadline") else ""
+                    r_title = f"NEXT · {task['minutes']} MIN · LECTURE{dl_s}"
+                    r_name = task["topic"]
+                    r_sub = f"{short_subj(task['subject'])} · {task['why']}"
                 p_lbl, p_acc = "▶ LECTURE", GREEN
             p_act = self.coach_next
         else:
@@ -1197,7 +1230,7 @@ class LockInDesktop:
         else:
             self.show_plan()
 
-    def start_coach_task(self, task):
+    def start_coach_task(self, task, follow_task_topic=False):
         if not task:
             return
         k = task.get("kind")
@@ -1238,8 +1271,16 @@ class LockInDesktop:
             self.trigger_sync(force=True)
             self.render()
             return
-        subject, topic = task["subject"], task["topic"]
-        self._select_subject_topic(subject, topic)
+        if follow_task_topic:
+            self.manual_topic_override = False
+        if k == "learn" and not follow_task_topic and self.manual_topic_override and self.cfg.get("subject"):
+            subject, topic = self.cfg["subject"], self.cfg.get("topic", "")
+            active_task = dict(task)
+            active_task["subject"], active_task["topic"] = subject, topic
+        else:
+            subject, topic = task["subject"], task["topic"]
+            active_task = task
+            self._select_subject_topic(subject, topic, user=False)
         if not self.ledger.begin(subject, topic=topic, activity=k):
             self.set_message("4h daily cap reached. Rest up!")
             self.render()
@@ -1248,18 +1289,23 @@ class LockInDesktop:
         self.elapsed = 0.0
         self.break_notified = False
         self.overtime_notified = False
-        self.task_target = task["minutes"] * 60
-        self.current_task = task
+        self.task_target = active_task["minutes"] * 60
+        self.current_task = active_task
         self.last_tick, self.last_wall = time.monotonic(), self.ledger.now()
         self.hud.dismissed_for_run = False
-        self.set_message(task["steps"])
+        self.set_message(active_task["steps"])
         self.trigger_sync(force=True)
         self.render()
 
-    def _select_subject_topic(self, subject, topic):
+    def _select_subject_topic(self, subject, topic, user=True):
         if self.running:
             self.pause("Topic changed.")
         self.finalize_paused()
+        if user:
+            self.manual_topic_override = True
+        if not topic and user and subject != "Mixed PYQs / Mock Test":
+            roots = self.coach.roots(subject)
+            topic = next((t for t in roots if not self.coach.covered(subject, t)), roots[0] if roots else "")
         self.elapsed = 0.0
         topics = dict(self.cfg.get("topics", {}))
         if topic and topic not in topics.get(subject, []):
@@ -1680,7 +1726,7 @@ class LockInDesktop:
             arow = tk.Frame(box, bg=BG)
             arow.pack(anchor="w", padx=10, pady=(0, 8))
             tk.Button(arow, text="Start", bg=AMBER if k == "break" else GREEN, fg=GREEN_DARK, relief="flat", padx=12,
-                      command=lambda task=t: (dlg.destroy(), self.start_coach_task(task))).pack(side="left", padx=(0, 8))
+                      command=lambda task=t: (dlg.destroy(), self.start_coach_task(task, follow_task_topic=True))).pack(side="left", padx=(0, 8))
             if k == "pyq":
                 tk.Button(arow, text="Skip PYQ today", bg=BTN, fg=WHITE, relief="flat",
                           command=lambda: (self.coach.mark_pyq_done(skipped=True), dlg.destroy(), self.render(), self.show_plan())).pack(side="left")

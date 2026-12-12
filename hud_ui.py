@@ -312,7 +312,11 @@ class HeadsUpHUD(Gtk.Window):
             if not is_run and hasattr(host, "next_step"):
                 nxt = host.next_step()
                 if nxt:
-                    primary = nxt.get("display") or nxt.get("topic") or primary
+                    if nxt.get("kind") == "learn" and hasattr(host, "effective_learn_target"):
+                        ls, lt, _ = host.effective_learn_target(nxt)
+                        primary = split_topic(lt)[0] or short_subject(ls) or primary
+                    else:
+                        primary = nxt.get("display") or nxt.get("topic") or primary
                     secondary = f"Next: {nxt['minutes']}m {nxt['label']} · {today_min}/{budget_min}m"
                     sec_col = GREEN
                 else:

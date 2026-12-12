@@ -75,6 +75,9 @@ class Coach:
         self._snapshot=None;self._snapshot_at=0
         self._route_key=None;self._route_totals={}
         self._catalog_sig=None
+        self._schedule_mtime=None
+        self._deadlines={}
+        self._topic_deadlines={}
         self.sync_catalog()
 
     def meta(self,name,default=None):
@@ -419,6 +422,107 @@ class Coach:
         except (ValueError,KeyError):return default
         return min(default,max(1,horizon//3)) if 0<horizon<180 else default
 
+    def _load_deadlines(self):
+        """Read subject/topic hard deadlines from Obsidian Schedule.md (cached by mtime), with calendar fallback."""
+        # Defaults mirrored from Schedule.md / Full Schedule.md
+        subj_dl={
+            'Discrete Mathematics':'2026-12-24',
+            'Programming & Data Structures':'2027-02-08',
+            'Digital Logic':'2027-01-18',
+            'Engineering Mathematics':'2027-05-31',
+            'Operating Systems':'2027-02-28',
+            'Databases':'2027-05-20',
+            'Theory of Computation':'2027-06-20',
+            'Compiler Design':'2027-08-14',
+            'Algorithms':'2027-08-14',
+            'Computer Networks':'2027-08-14',
+            'Computer Organization':'2027-08-14',
+            'General Aptitude':'2027-08-14',
+        }
+        topic_dl={
+            ('Programming & Data Structures','C Programming'):'2027-01-05',
+            ('Programming & Data Structures','Recursion'):'2027-02-08',
+            ('Programming & Data Structures','Arrays & Linked Lists'):'2027-02-08',
+            ('Programming & Data Structures','Stacks & Queues'):'2027-02-08',
+            ('Programming & Data Structures','Trees'):'2027-02-08',
+            ('Programming & Data Structures','Hashing'):'2027-02-08',
+            ('Engineering Mathematics','Linear Algebra'):'2027-02-28',
+            ('Engineering Mathematics','Probability & Statistics'):'2027-02-28',
+            ('Engineering Mathematics','Calculus'):'2027-05-31',
+        }
+        vault=self.ledger.settings.get('coach_vault')
+        sched_path=Path(vault)/'Schedule.md' if vault else None
+        mtime=None
+        if sched_path and sched_path.exists():
+            try:mtime=sched_path.stat().st_mtime
+            except OSError:mtime=None
+        if self._deadlines and mtime==self._schedule_mtime:
+            return self._deadlines,self._topic_deadlines
+        months={'jan':1,'feb':2,'mar':3,'apr':4,'may':5,'jun':6,'jul':7,'aug':8,'sep':9,'oct':10,'nov':11,'dec':12}
+        def parse_date(cell):
+            m=re.search(r'(\d{1,2})\s+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+(202\d)',cell,re.I)
+            if m:
+                return f'{int(m.group(3)):04d}-{months[m.group(2).lower()[:3]]:02d}-{int(m.group(1)):02d}'
+            m2=re.search(r'(\d{1,2})\s+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*',cell,re.I)
+            if m2:
+                mon=months[m2.group(2).lower()[:3]]
+                yr=2026 if mon==12 else 2027
+                return f'{yr:04d}-{mon:02d}-{int(m2.group(1)):02d}'
+            return None
+        name_map={
+            'discrete mathematics':('Discrete Mathematics',None),
+            'c programming':('Programming & Data Structures','C Programming'),
+            'data structures':('Programming & Data Structures','__DS__'),
+            'digital logic':('Digital Logic',None),
+            'linear algebra':('Engineering Mathematics','Linear Algebra'),
+            'operating systems':('Operating Systems',None),
+            'probability & statistics':('Engineering Mathematics','Probability & Statistics'),
+            'databases (dbms)':('Databases',None),
+            'databases':('Databases',None),
+            'calculus':('Engineering Mathematics','Calculus'),
+            'theory of computation':('Theory of Computation',None),
+            'compiler design':('Compiler Design',None),
+            'algorithms':('Algorithms',None),
+            'computer networks':('Computer Networks',None),
+            'computer organization':('Computer Organization',None),
+            'computer organisation':('Computer Organization',None),
+            'general aptitude':('General Aptitude',None),
+        }
+        if sched_path and sched_path.exists():
+            try:
+                for line in sched_path.read_text(encoding='utf-8').splitlines():
+                    if not line.startswith('|'):continue
+                    parts=[p.strip() for p in line.strip('|').split('|')]
+                    if len(parts)<4:continue
+                    raw_name=re.sub(r'\*+','',parts[0]).strip().lower()
+                    mapped=name_map.get(raw_name)
+                    if not mapped:continue
+                    dt=parse_date(parts[3])
+                    if not dt:continue
+                    subj,top=mapped
+                    if top is None:
+                        subj_dl[subj]=dt
+                    elif top=='__DS__':
+                        subj_dl[subj]=dt
+                        for ds_t in ('Recursion','Arrays & Linked Lists','Stacks & Queues','Trees','Hashing'):
+                            topic_dl[(subj,ds_t)]=dt
+                    else:
+                        topic_dl[(subj,top)]=dt
+            except OSError:
+                pass
+        self._deadlines=subj_dl
+        self._topic_deadlines=topic_dl
+        self._schedule_mtime=mtime
+        return subj_dl,topic_dl
+
+    def deadline_for(self,subject,topic=None):
+        subj_dl,topic_dl=self._load_deadlines()
+        if topic:
+            root=topic.split(' / ',1)[0]
+            if (subject,root) in topic_dl:
+                return topic_dl[(subject,root)]
+        return subj_dl.get(subject)
+
     def next_learning(self,day,skip=None):
         if day>=date(2028,1,1):return None
         skip=set(skip or ())
@@ -441,22 +545,33 @@ class Coach:
             candidates=[]
             for order,(subject,hours) in enumerate(active['subject_hours'].items()):
                 if hours<=0:continue
+                is_ga=(subject=='General Aptitude')
                 topic_hours=active.get('topic_hours',{}).get(subject,{})
                 if topic_hours:
                     for topic,target in topic_hours.items():
                         if topic not in self.roots(subject) or self.covered(subject,topic) or (subject,topic) in skip:continue
                         logged=sum(v for (s,t),v in totals.items() if s==subject and (t==topic or t.startswith(topic+' / ')))
-                        candidates.append((logged/target,order,subject,topic))
+                        dl=self.deadline_for(subject,topic) or '2028-02-05'
+                        budget_met=logged>=target
+                        candidates.append((is_ga,budget_met,dl,order,logged/max(0.1,target),subject,topic,logged,target))
                 else:
                     topic=next((t for t in self.roots(subject) if not self.covered(subject,t) and (subject,t) not in skip),None)
                     if topic:
                         logged=sum(v for (s,t),v in totals.items() if s==subject)
-                        candidates.append((logged/hours,order,subject,topic))
+                        dl=self.deadline_for(subject,topic) or '2028-02-05'
+                        budget_met=logged>=hours
+                        candidates.append((is_ga,budget_met,dl,order,logged/max(0.1,hours),subject,topic,logged,hours))
             if candidates:
-                _,_,subject,topic=min(candidates)
-                return self.task(subject,topic,'learn',15 if subject=='General Aptitude' else 40,
-                    'An unfinished part in this block; actual logged time balances the lanes.',
+                _,_,dl,_,_,subject,topic,logged,target=min(candidates)
+                dl_dt=date.fromisoformat(dl)
+                d_left=(dl_dt-day).days
+                dl_str=f"due {dl_dt:%d %b} ({d_left}d left)" if d_left>=0 else f"deadline {dl_dt:%d %b} ({-d_left}d past)"
+                why=f"Schedule priority: {dl_str} · {logged:.1f}/{target}h in Block {active['id']}."
+                task=self.task(subject,topic,'learn',15 if subject=='General Aptitude' else 40,why,
                     'Continue the next lesson/example in your paper notes; finish with 2–3 fresh questions.')
+                task['deadline']=dl
+                task['days_to_deadline']=d_left
+                return task
         if not focus and day<date(2026,11,20):focus=['Discrete Mathematics']
         future=[subject for stage in self.calendar if stage['end']>=str(day) for subject in stage['subjects']]
         subjects=list(dict.fromkeys(focus+[configured]+future+list(self.ledger.settings.get('subjects',[]))))
@@ -464,8 +579,17 @@ class Coach:
             if subject=='Mixed PYQs / Mock Test':continue
             for topic in self.roots(subject):
                 if not self.covered(subject,topic) and (subject,topic) not in skip:
-                    return self.task(subject,topic,'learn',40,'Next unfinished part in the current subject order.',
+                    dl=self.deadline_for(subject,topic)
+                    why='Next unfinished part in the Obsidian schedule.'
+                    if dl:
+                        d_left=(date.fromisoformat(dl)-day).days
+                        why=f"Schedule priority: due {date.fromisoformat(dl):%d %b} ({d_left}d left)."
+                    task=self.task(subject,topic,'learn',40,why,
                         'Continue the next lesson/example in your paper notes; finish with 2–3 fresh questions.')
+                    if dl:
+                        task['deadline']=dl
+                        task['days_to_deadline']=(date.fromisoformat(dl)-day).days
+                    return task
         if skip:
             return self.next_learning(day,skip=())
         return None
@@ -480,7 +604,13 @@ class Coach:
         items=[]
         for subject,target in active['subject_hours'].items():
             if target<=0:continue
-            items.append({'subject':subject,'logged':round(totals.get(subject,0.0),1),'target':target})
+            nxt_topic=next((t for t in self.roots(subject) if not self.covered(subject,t)),None)
+            dl=self.deadline_for(subject,nxt_topic)
+            item={'subject':subject,'logged':round(totals.get(subject,0.0),1),'target':target}
+            if dl:
+                item['deadline']=dl
+                item['days_left']=(date.fromisoformat(dl)-day).days
+            items.append(item)
         return {'id':active['id'],'start':active['start'],'end':active['end'],'mode':active.get('mode','normal'),'items':items}
 
     def last_active_day(self,day):
